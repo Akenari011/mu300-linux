@@ -299,7 +299,7 @@ Requires=bixi-owrt-bridge.service
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/mkdir -p /run/bixi-owrt /run/bixi-hotspot
-ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --drop-capability=CAP_NET_ADMIN,CAP_NET_RAW,CAP_SYS_ADMIN --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /sbin/init
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --drop-capability=CAP_NET_ADMIN,CAP_NET_RAW --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /sbin/init
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=15
