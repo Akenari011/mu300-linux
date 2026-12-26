@@ -411,7 +411,7 @@ EOF
 cat > "$OWRT_UNIT" <<'EOF'
 [Unit]
 Description=Xiaomi bixi containerized OpenWrt 25.12.7 (LuCI Aurora + mu300)
-After=network-online.target bixi-owrt-bridge.service bixi-owrt-guard.service
+After=network.target bixi-owrt-bridge.service bixi-owrt-guard.service
 Requires=bixi-owrt-bridge.service
 Wants=bixi-owrt-guard.service
 

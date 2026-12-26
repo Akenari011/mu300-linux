@@ -690,6 +690,15 @@ class Round7M6HardeningAndFixes(Stage5Base):
         self.assertIn("10.42.0.1:80", init_text)
         self.assertIn("bixi-owrt-guard.service", install_text)
         self.assertIn("--apply-guard", install_text)
+        # Boot latency contract: no service/template under bixi/ may block on network-online.target.
+        self.assertIn("After=network.target bixi-owrt-bridge.service bixi-owrt-guard.service", install_text)
+        for p in (REPO / "bixi").rglob("*"):
+            if p.is_file() and p.name != "test_stage5_bridge.py" and "__pycache__" not in p.parts:
+                try:
+                    raw = p.read_text(encoding="utf-8")
+                except UnicodeDecodeError:
+                    continue
+                self.assertNotIn("network-online.target", raw, f"boot-blocking target in {p.relative_to(REPO)}")
         # Never unconditionally fall back with || grep to /proc/net/fib_trie.
         self.assertNotIn("|| grep -q '10\\.42\\.0\\.1' /proc/net/fib_trie", init_text)
         self.assertIn("elif [ -r /proc/net/fib_trie ]; then", init_text)
