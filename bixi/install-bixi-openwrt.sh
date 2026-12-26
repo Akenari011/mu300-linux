@@ -152,16 +152,10 @@ chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
     "$MACHINE_DIR/etc/config/unisoc_modem"
 
-# 6. Disable conflicting container networking/firewall/Unisoc init scripts.
+# 6. Strictly whitelist container rc.d services so OpenWrt never starts
+# network (netifd), firewall, dnsmasq, odhcpd, sysctl, or dropbear on host netns.
 log "Configuring container services and uhttpd (:80, Aurora theme)"
-for svc in dnsmasq firewall odhcpd netifd \
-    unisoc-ttl mu300-charge unisoc-modem-ui unisoc-wifi-sleep \
-    unisoc-cpu unisoc-cpu-cores unisoc-cpu-idle \
-    unisoc-network-performance unisoc-sms-forward; do
-    rm -f "$MACHINE_DIR/etc/rc.d/S"[0-9]*"${svc}" "$MACHINE_DIR/etc/rc.d/K"[0-9]*"${svc}"
-done
-
-# Ensure core Stage 1 services are enabled on boot.
+rm -rf "$MACHINE_DIR/etc/rc.d"
 mkdir -p "$MACHINE_DIR/etc/rc.d"
 ln -sf ../init.d/ubusd "$MACHINE_DIR/etc/rc.d/S10ubusd" 2>/dev/null || true
 ln -sf ../init.d/rpcd "$MACHINE_DIR/etc/rc.d/S12rpcd"
@@ -231,7 +225,7 @@ Requires=bixi-owrt-bridge.service
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/mkdir -p /run/bixi-owrt /run/bixi-hotspot
-ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --capability=CAP_NET_ADMIN,CAP_NET_RAW --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /sbin/init
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --drop-capability=CAP_NET_ADMIN,CAP_NET_RAW,CAP_SYS_ADMIN --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /sbin/init
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=15
