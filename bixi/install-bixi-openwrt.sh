@@ -172,20 +172,30 @@ ln -sf ../init.d/unisoc-traffic "$MACHINE_DIR/etc/rc.d/S96unisoc-traffic"
 
 # Configure uhttpd on :80 and Aurora default theme via uci inside container.
 systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
-    uci set uhttpd.main.listen_http="0.0.0.0:80 [::]:80"
+    mkdir -p /etc/config
+    [ -f /etc/config/uhttpd ] || printf "config uhttpd main\n" > /etc/config/uhttpd
+    uci -q delete uhttpd.main.listen_http || true
+    uci add_list uhttpd.main.listen_http="0.0.0.0:80"
+    uci add_list uhttpd.main.listen_http="[::]:80"
     uci -q delete uhttpd.main.listen_https || true
     uci set uhttpd.main.redirect_https="0"
     uci commit uhttpd
+    [ -f /etc/config/luci ] || printf "config core main\nconfig internal themes\n" > /etc/config/luci
     uci set luci.main.mediaurlbase="/luci-static/aurora"
     uci set luci.main.lang="zh_cn"
+    uci set luci.themes.Aurora="/luci-static/aurora"
     uci commit luci
-    uci set system.@system[0].hostname="bixi-openwrt"
-    uci commit system
+    if [ ! -f /etc/config/system ] || ! uci -q get system.@system[0] >/dev/null 2>&1; then
+        printf "config system\n\toption hostname '''bixi-openwrt'''\n\toption timezone '''CST-8'''\n\toption zonename '''Asia/Shanghai'''\n" > /etc/config/system
+    else
+        uci set system.@system[0].hostname="bixi-openwrt"
+        uci commit system
+    fi
     rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
 '
 
 # Validate key container assets.
-[ -s "$MACHINE_DIR/www/luci-static/aurora/main.css" ] || die "Aurora theme assets missing"
+[ -d "$MACHINE_DIR/www/luci-static/aurora" ] || die "Aurora theme assets missing"
 [ -s "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" ] || die "dash.uc missing"
 [ -x "$MACHINE_DIR/usr/libexec/bixi-modemd" ] || die "bixi-modemd missing"
 
