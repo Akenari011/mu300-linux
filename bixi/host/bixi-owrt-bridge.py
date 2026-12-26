@@ -73,7 +73,11 @@ DEFAULT_SOCKET = os.environ.get("BIXI_OWRT_BRIDGE_SOCK", "/run/bixi-owrt/bridge.
 QMI_MENU_BIN = os.environ.get("BIXI_QMI_MENU", "/usr/bin/bixi-qmi-menu")
 HOTSPOT_DIR = Path(os.environ.get("BIXI_HOTSPOT_DIR", "/run/bixi-hotspot"))
 HOTSPOT_CTL = os.environ.get("BIXI_HOTSPOT_CTL", "/usr/lib/bixi/bixi-hotspot-ctl")
-HOTSPOT_SAVED = Path(os.environ.get("BIXI_HOTSPOT_SAVED", "/run/bixi-owrt/hotspot-saved.json"))
+HOTSPOT_SAVED = Path(os.environ.get("BIXI_HOTSPOT_SAVED", "/var/lib/bixi-owrt/hotspot-saved.json"))
+HOTSPOT_SAVED_LEGACY = Path(os.environ.get("BIXI_HOTSPOT_SAVED_LEGACY", "/run/bixi-owrt/hotspot-saved.json"))
+WIRELESS_REGDOM_FILE = Path(os.environ.get("BIXI_WIRELESS_REGDOM_PATH", "/etc/conf.d/wireless-regdom"))
+OWRT_GUARD_TABLE = "bixi_owrt_guard"
+ALLOWED_PEER_UIDS: frozenset[int] | None = None
 HOSTAPD_CLI_BIN = os.environ.get("BIXI_HOSTAPD_CLI", "/usr/bin/hostapd_cli")
 IW_BIN = os.environ.get("BIXI_IW_BIN", "/usr/sbin/iw")
 DMAILCTL_BIN = os.environ.get("BIXI_DMAILCTL", "/usr/bin/dmailctl")
@@ -1761,16 +1765,87 @@ def _capture_hotspot_config() -> dict[str, Any] | None:
     return cfg if cfg.get("ssid") else None
 
 
+def _write_wireless_regdom(country: str, path: Path | None = None) -> tuple[bool, str | None]:
+    code = str(country or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", code) or code == "00":
+        return False, "invalid country code"
+    if path is not None:
+        target = Path(path)
+    elif "BIXI_WIRELESS_REGDOM_PATH" in os.environ and os.environ["BIXI_WIRELESS_REGDOM_PATH"].strip():
+        target = Path(os.environ["BIXI_WIRELESS_REGDOM_PATH"].strip())
+    else:
+        target = WIRELESS_REGDOM_FILE
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        lines: list[str] = []
+        if target.is_file():
+            existing = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line in existing:
+                if re.match(r"^[ \t]*WIRELESS_REGDOM=", line):
+                    lines.append("#" + line)
+                else:
+                    lines.append(line)
+        lines.append(f'WIRELESS_REGDOM="{code}"')
+        body = "\n".join(lines) + "\n"
+        tmp = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, target)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        return True, None
+    except OSError as exc:
+        return False, f"failed to update {target}: {exc}"
+
+
 def _save_hotspot_config(cfg: dict[str, Any]) -> None:
     try:
         HOTSPOT_SAVED.parent.mkdir(parents=True, exist_ok=True)
-        tmp = HOTSPOT_SAVED.with_suffix(".tmp")
+        tmp = HOTSPOT_SAVED.parent / f".{HOTSPOT_SAVED.name}.{os.getpid()}.{threading.get_ident()}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(cfg, fh, ensure_ascii=False)
-        os.replace(tmp, HOTSPOT_SAVED)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, HOTSPOT_SAVED)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     except OSError:
         pass
+
+
+def _load_saved_hotspot_config() -> dict[str, Any]:
+    if HOTSPOT_SAVED.is_file():
+        try:
+            raw = json.loads(HOTSPOT_SAVED.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except (OSError, json.JSONDecodeError):
+            pass
+    if HOTSPOT_SAVED_LEGACY != HOTSPOT_SAVED and HOTSPOT_SAVED_LEGACY.is_file():
+        try:
+            raw = json.loads(HOTSPOT_SAVED_LEGACY.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                _save_hotspot_config(raw)
+                return raw
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
 
 
 def hotspot_set(on: bool) -> dict[str, Any]:
@@ -1784,16 +1859,10 @@ def hotspot_set(on: bool) -> dict[str, Any]:
         rc, out, err = _run_cmd([ctl, "stop"], timeout=CMD_TIMEOUT_SEC)
         if rc != 0:
             return {"ok": False, "error": _last_line(err or out, f"hotspot stop failed (exit {rc})")}
+        _hotspot_idle_wake.set()
         return {"ok": True, "active": False, "hotspot": read_hotspot_status()}
 
-    cfg = None
-    if HOTSPOT_SAVED.is_file():
-        try:
-            raw = json.loads(HOTSPOT_SAVED.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                cfg = raw
-        except (OSError, json.JSONDecodeError):
-            cfg = None
+    cfg = _load_saved_hotspot_config() or None
     if not cfg:
         cfg = _capture_hotspot_config()
     if not cfg or not cfg.get("ssid"):
@@ -1823,19 +1892,8 @@ def hotspot_set(on: bool) -> dict[str, Any]:
         return {"ok": False, "error": _last_line(err or out, f"hotspot start failed (exit {rc})")}
     if cfg.get("txpower") is not None:
         _set_hotspot_txpower(cfg.get("txpower"))
+    _hotspot_idle_wake.set()
     return {"ok": True, "active": True, "hotspot": read_hotspot_status()}
-
-
-
-def _load_saved_hotspot_config() -> dict[str, Any]:
-    if HOTSPOT_SAVED.is_file():
-        try:
-            raw = json.loads(HOTSPOT_SAVED.read_text(encoding='utf-8'))
-            if isinstance(raw, dict):
-                return raw
-        except (OSError, json.JSONDecodeError):
-            pass
-    return {}
 
 
 def hotspot_config_get() -> dict[str, Any]:
@@ -1944,6 +2002,9 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
     _save_hotspot_config(new_cfg)
 
     if country:
+        ok_reg, err_reg = _write_wireless_regdom(country)
+        if not ok_reg:
+            return {'ok': False, 'error': err_reg or '写入国家码配置 /etc/conf.d/wireless-regdom 失败'}
         iw_bin = _find_bin(IW_BIN, ('/sbin/iw', '/usr/bin/iw'))
         if iw_bin:
             _run_cmd([iw_bin, 'reg', 'set', country], timeout=3.0)
@@ -1952,6 +2013,7 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
         rc, out, err = _run_cmd([ctl, 'stop'], timeout=CMD_TIMEOUT_SEC)
         if rc != 0:
             return {'ok': False, 'error': _last_line(err or out, f'hotspot stop failed (exit {rc})')}
+        _hotspot_idle_wake.set()
         return {'ok': True, 'config': hotspot_config_get()}
 
     cmd = [ctl, 'start', ssid, band, std, sec, '1' if hidden_b else '0']
@@ -1963,7 +2025,9 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
     if tx_req is not None:
         ok_tx, _norm_tx, err_tx = _set_hotspot_txpower(tx_req)
         if not ok_tx:
+            _hotspot_idle_wake.set()
             return {'ok': False, 'error': err_tx or '发射功率设置失败', 'config': hotspot_config_get()}
+    _hotspot_idle_wake.set()
     return {'ok': True, 'config': hotspot_config_get()}
 
 
@@ -3048,6 +3112,51 @@ def _nft_run(args: list[str]) -> tuple[int, str, str]:
     return _run_cmd([nft_bin, *args], timeout=10.0)
 
 
+def build_owrt_guard_nft() -> str:
+    """Return idempotent nftables script restricting TCP :80 to lo and hotspot AP subnet."""
+    return (
+        f"add table inet {OWRT_GUARD_TABLE}\n"
+        f"delete table inet {OWRT_GUARD_TABLE}\n"
+        f"table inet {OWRT_GUARD_TABLE} {{\n"
+        "    chain input {\n"
+        "        type filter hook input priority -10; policy accept;\n"
+        "        tcp dport 80 iifname \"lo\" accept\n"
+        "        tcp dport 80 iifname \"rmnet_data*\" drop\n"
+        "        tcp dport 80 iifname \"rmnet*\" drop\n"
+        "        tcp dport 80 iifname \"ccmni*\" drop\n"
+        "        tcp dport 80 iifname \"wwan*\" drop\n"
+        "        tcp dport 80 iifname \"Meta\" drop\n"
+        "        tcp dport 80 ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 iifname != \"rmnet_data*\" accept\n"
+        "        tcp dport 80 drop\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def apply_owrt_guard_nft() -> tuple[bool, str | None]:
+    """Idempotently load inet bixi_owrt_guard to shield OpenWrt uhttpd :80."""
+    nft_bin = _find_bin(NFT_BIN, ("/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"))
+    if not nft_bin:
+        return False, "nft not found"
+    try:
+        proc = subprocess.run(
+            [nft_bin, "-f", "-"],
+            input=build_owrt_guard_nft(),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            env=SAFE_ENV,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "nft guard apply timed out"
+    except OSError as exc:
+        return False, str(exc)
+    if proc.returncode != 0:
+        return False, _last_line(proc.stderr or proc.stdout, f"nft guard apply failed (exit {proc.returncode})")
+    return True, None
+
+
 def _apply_ttl_nft(val: int | None) -> tuple[bool, str | None]:
     """Create/replace only inet bixi_ttl postrouting chain; never touch other tables."""
     # Delete only our own dedicated table first so off/stale rules are fully replaced.
@@ -3922,6 +4031,12 @@ def radio_set(on: Any) -> dict[str, Any]:
 
 def _replay_persisted_state() -> None:
     """Best-effort replay of persisted host settings at bridge startup."""
+    try:
+        ok_guard, err_guard = apply_owrt_guard_nft()
+        if not ok_guard:
+            print(f"bixi-owrt-bridge: owrt guard nft apply failed: {err_guard}", file=sys.stderr)
+    except Exception as exc:
+        print(f"bixi-owrt-bridge: owrt guard nft error: {exc}", file=sys.stderr)
     try:
         saved = _read_json_file(TTL_STATE_FILE)
         if saved is not None:
@@ -4980,10 +5095,66 @@ def handle_request(req: Any) -> dict[str, Any]:
     return {"ok": False, "error": "unsupported action"}
 
 
+def _parse_allowed_uids(raw: str | None) -> frozenset[int]:
+    if raw is None or not raw.strip():
+        return frozenset({0})
+    parsed: set[int] = {0}
+    for token in raw.split(","):
+        item = token.strip()
+        if not re.fullmatch(r"\d+", item):
+            print(f"bixi-owrt-bridge: invalid BIXI_ALLOWED_UIDS entry {item!r}; falling back to uid 0 only", file=sys.stderr)
+            return frozenset({0})
+        uid_val = int(item)
+        if uid_val < 0 or uid_val > 2147483647:
+            print(f"bixi-owrt-bridge: out-of-range BIXI_ALLOWED_UIDS entry {item!r}; falling back to uid 0 only", file=sys.stderr)
+            return frozenset({0})
+        parsed.add(uid_val)
+    return frozenset(parsed)
+
+
+def _allowed_peer_uids() -> frozenset[int]:
+    if ALLOWED_PEER_UIDS is not None:
+        return frozenset(ALLOWED_PEER_UIDS)
+    return _parse_allowed_uids(os.environ.get("BIXI_ALLOWED_UIDS"))
+
+
+def _get_peer_cred(conn: socket.socket) -> tuple[int, int, int] | None:
+    so_peercred = getattr(socket, "SO_PEERCRED", 17)
+    fmt = "iII"
+    size = struct.calcsize(fmt)
+    try:
+        raw = conn.getsockopt(socket.SOL_SOCKET, so_peercred, size)
+        if len(raw) != size:
+            return None
+        pid, uid, gid = struct.unpack(fmt, raw)
+        return (int(pid), int(uid), int(gid))
+    except (OSError, struct.error):
+        return None
+
+
 class BridgeHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         try:
             self.connection.settimeout(5.0)
+            cred = _get_peer_cred(self.connection)
+            allowed_uids = _allowed_peer_uids()
+            if cred is None or cred[1] not in allowed_uids:
+                if cred is None:
+                    print("bixi-owrt-bridge: rejected peer: SO_PEERCRED unavailable", file=sys.stderr)
+                else:
+                    print(
+                        f"bixi-owrt-bridge: rejected unauthorized peer pid={cred[0]} uid={cred[1]} gid={cred[2]}",
+                        file=sys.stderr,
+                    )
+                resp: dict[str, Any] = {
+                    "ok": 0,
+                    "error": "unauthorized_peer",
+                    "detail": "peer credentials rejected",
+                }
+                payload = (json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                self.wfile.write(payload)
+                self.wfile.flush()
+                return
             raw = self.rfile.readline(MAX_REQUEST_BYTES + 1)
             if not raw:
                 return
@@ -5012,7 +5183,12 @@ def serve(sock_path: str) -> int:
     _replay_persisted_state()
     threading.Thread(target=_hotspot_idle_loop, daemon=True).start()
     parent = os.path.dirname(os.path.abspath(sock_path))
-    os.makedirs(parent, mode=0o755, exist_ok=True)
+    os.makedirs(parent, mode=0o750, exist_ok=True)
+    if os.path.basename(parent) == "bixi-owrt":
+        try:
+            os.chmod(parent, 0o750)
+        except OSError:
+            pass
     try:
         os.unlink(sock_path)
     except FileNotFoundError:
@@ -5041,7 +5217,14 @@ def serve(sock_path: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Host QMI/dmail/SMS/hotspot bridge for OpenWrt container")
     parser.add_argument("--socket", default=DEFAULT_SOCKET, help="Unix socket path")
+    parser.add_argument("--apply-guard", action="store_true", help="Apply host nftables inet bixi_owrt_guard table and exit")
     args = parser.parse_args()
+    if args.apply_guard:
+        ok, err = apply_owrt_guard_nft()
+        if not ok:
+            print(f"bixi-owrt-bridge: failed to apply owrt guard nftables: {err}", file=sys.stderr)
+            return 1
+        return 0
     return serve(args.socket)
 
 

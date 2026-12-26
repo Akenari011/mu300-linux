@@ -74,7 +74,16 @@ if [ -x /usr/libexec/unisoc-modem/sms-forward ]; then
     supervise sms-forward /usr/libexec/unisoc-modem/sms-forward run
 fi
 
-# 5. Run uhttpd in foreground on :80.
+# 5. Run uhttpd in foreground on 127.0.0.1:80 (never bind 0.0.0.0 or [::]).
+# Optional controlled hotspot LAN binding when BIXI_OWRT_LISTEN_LAN=1 and 10.42.0.1 is present.
+UHTTPD_LISTEN="-p 127.0.0.1:80"
+if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] || [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
+    if (command -v ip >/dev/null 2>&1 && ip -4 addr show 2>/dev/null | grep -q 'inet 10\.42\.0\.1/') \
+       || grep -q '10\.42\.0\.1' /proc/net/fib_trie 2>/dev/null; then
+        UHTTPD_LISTEN="$UHTTPD_LISTEN -p 10.42.0.1:80"
+    fi
+fi
+# shellcheck disable=SC2086
 exec /usr/sbin/uhttpd -f -h /www -r bixi-openwrt -x /cgi-bin -u /ubus \
     -t 60 -T 30 -k 20 -A 1 -n 3 -N 100 \
-    -p 0.0.0.0:80 -p [::]:80
+    $UHTTPD_LISTEN

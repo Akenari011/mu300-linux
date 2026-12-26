@@ -30,7 +30,8 @@ class Stage5Base(unittest.TestCase):
                      "PROC_SYS_DIR", "POWER_SUPPLY_DIR", "HOTSPOT_DIR", "HOTSPOT_SAVED",
                      "HOTSPOT_IDLE_FILE", "HOTSPOT_CTL", "ACCEL_STATE_FILE", "BAND_LOCKS_FILE",
                      "QMI_MENU_BIN", "LPAC_BIN", "EUICC_LOCK_FILE", "EUICC_RUN_DIR",
-                     "EUICC_TRUST_DIR"):
+                     "EUICC_TRUST_DIR", "HOTSPOT_SAVED_LEGACY", "WIRELESS_REGDOM_FILE",
+                     "ALLOWED_PEER_UIDS"):
             old = getattr(b, name)
             self.addCleanup(setattr, b, name, old)
         b._band_caps_cache.clear()
@@ -120,6 +121,8 @@ static inline int getenv_or_default(const char *n, int d) { const char *v=getenv
     def test_unix_socket_and_shell_adapter_contracts(self):
         import socket
         import shutil
+        # Explicitly allow current test UID for basic RPC contract test (default allows only UID 0).
+        b.ALLOWED_PEER_UIDS = frozenset({0, os.geteuid()})
         # Start real Unix socket server loop in a thread on tmpfs socket.
         sock_path = str(self.tmp / "bridge.sock")
         server = b.ThreadedUnixServer(sock_path, b.BridgeHandler)
@@ -671,6 +674,221 @@ class Round6EuiccQmiBridge(Stage5Base):
         changed = dict(data, confirmation="different-code")
         self.assertEqual(b.euicc_job_start(changed)["error"], "request_changed")
         self.assertEqual(b.euicc_job_status("bad"), {"ok": 0, "error": "invalid_job"})
+
+
+
+
+class Round7M6HardeningAndFixes(Stage5Base):
+    def test_m6_f1_uhttpd_binding_and_nft_guard(self):
+        install_text = (REPO / "bixi/install-bixi-openwrt.sh").read_text(encoding="utf-8")
+        init_text = (REPO / "bixi/overlay/usr/libexec/bixi-container-init").read_text(encoding="utf-8")
+        for label, content in (("install-bixi-openwrt.sh", install_text), ("bixi-container-init", init_text)):
+            self.assertNotIn("0.0.0.0:80", content, label)
+            self.assertNotIn("[::]:80", content, label)
+            self.assertIn("127.0.0.1:80", content, label)
+        self.assertIn("BIXI_OWRT_LISTEN_LAN", init_text)
+        self.assertIn("10.42.0.1:80", init_text)
+        self.assertIn("bixi-owrt-guard.service", install_text)
+        self.assertIn("--apply-guard", install_text)
+
+        rules = b.build_owrt_guard_nft()
+        self.assertIn("table inet bixi_owrt_guard", rules)
+        self.assertIn("chain input", rules)
+        self.assertIn('tcp dport 80 iifname "lo" accept', rules)
+        self.assertIn('tcp dport 80 iifname "rmnet_data*" drop', rules)
+        self.assertIn('ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 iifname != "rmnet_data*" accept', rules)
+        self.assertIn("tcp dport 80 drop", rules)
+
+    def test_m6_f2_unix_socket_peercred_and_dir_mode(self):
+        import socket
+        import threading
+
+        install_text = (REPO / "bixi/install-bixi-openwrt.sh").read_text(encoding="utf-8")
+        self.assertIn("RuntimeDirectoryMode=0750", install_text)
+        self.assertNotIn("RuntimeDirectoryMode=0755", install_text)
+
+        # Strict BIXI_ALLOWED_UIDS parsing (fail-closed on invalid input).
+        self.assertEqual(b._parse_allowed_uids(None), frozenset({0}))
+        self.assertEqual(b._parse_allowed_uids(""), frozenset({0}))
+        self.assertEqual(b._parse_allowed_uids("1000, 1001"), frozenset({0, 1000, 1001}))
+        self.assertEqual(b._parse_allowed_uids("1000,bad"), frozenset({0}))
+        self.assertEqual(b._parse_allowed_uids("-1"), frozenset({0}))
+        self.assertEqual(b._parse_allowed_uids("0,,1000"), frozenset({0}))
+
+        sock_path = str(self.tmp / "auth-bridge.sock")
+        server = b.ThreadedUnixServer(sock_path, b.BridgeHandler)
+        th = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        try:
+            def send_ping():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(3)
+                    s.connect(sock_path)
+                    s.sendall(b'{"action":"ping"}\n')
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        data += chunk
+                    return json.loads(data.decode("utf-8"))
+
+            # 1) Non-allowlisted peer UID is rejected before handle_request is invoked.
+            b.ALLOWED_PEER_UIDS = frozenset({0})
+            with mock.patch.object(b, "_get_peer_cred", return_value=(4242, 65534, 65534)),                  mock.patch.object(b, "handle_request") as mock_dispatch:
+                resp = send_ping()
+                self.assertEqual(resp["ok"], 0)
+                self.assertEqual(resp["error"], "unauthorized_peer")
+                mock_dispatch.assert_not_called()
+
+            # 2) SO_PEERCRED failure fails closed and never dispatches.
+            with mock.patch.object(b, "_get_peer_cred", return_value=None),                  mock.patch.object(b, "handle_request") as mock_dispatch:
+                resp = send_ping()
+                self.assertEqual(resp["ok"], 0)
+                self.assertEqual(resp["error"], "unauthorized_peer")
+                mock_dispatch.assert_not_called()
+
+            # 3) Real kernel SO_PEERCRED denies non-root under default uid-0 policy.
+            if os.geteuid() != 0:
+                b.ALLOWED_PEER_UIDS = None
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("BIXI_ALLOWED_UIDS", None)
+                    with mock.patch.object(b, "handle_request") as mock_dispatch:
+                        denied = send_ping()
+                        self.assertEqual(denied["ok"], 0)
+                        self.assertEqual(denied["error"], "unauthorized_peer")
+                        mock_dispatch.assert_not_called()
+
+            # 4) Real kernel SO_PEERCRED allows allowlisted UID.
+            b.ALLOWED_PEER_UIDS = frozenset({0, os.geteuid()})
+            ok_resp = send_ping()
+            self.assertTrue(ok_resp["ok"])
+            self.assertIn("ts", ok_resp)
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_m6_f3_country_sync_atomic_wireless_regdom(self):
+        reg_file = self.tmp / "etc/conf.d/wireless-regdom"
+        reg_file.parent.mkdir(parents=True)
+        reg_file.write_text("# comment\nWIRELESS_REGDOM=\"CN\"\n", encoding="utf-8")
+        b.WIRELESS_REGDOM_FILE = reg_file
+        b.HOTSPOT_SAVED = self.tmp / "var/lib/bixi-owrt/hotspot-saved.json"
+        b.HOTSPOT_DIR = self.tmp / "run/bixi-hotspot"
+        b.HOTSPOT_DIR.mkdir(parents=True)
+
+        fake_ctl = self.tmp / "bixi-hotspot-ctl"
+        fake_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ctl.chmod(0o755)
+        b.HOTSPOT_CTL = str(fake_ctl)
+
+        calls = []
+        regdom_at_start = []
+
+        def fake_run(cmd, timeout=15.0):
+            calls.append(list(cmd))
+            if cmd[0] == str(fake_ctl) and len(cmd) > 1 and cmd[1] == "start":
+                regdom_at_start.append(reg_file.read_text(encoding="utf-8"))
+            return (0, "", "")
+
+        b._run_cmd = fake_run
+        b._find_bin = lambda cfg, fb=(): str(fake_ctl) if cfg == str(fake_ctl) else "/usr/sbin/iw"
+        b.read_hotspot_status = lambda: {"active": True, "ssid": "Bixi6G", "band": "6ghz", "standard": "7", "security": "wpa3", "country": "JP"}
+        b.hotspot_clients = lambda: {"clients_count": 0, "clients": []}
+
+        res = b.hotspot_config_set({
+            "enabled": True,
+            "ssid": "Bixi6G",
+            "band": "6ghz",
+            "standard": "7",
+            "security": "wpa3",
+            "password": "testpassword123",
+            "country": "JP",
+        })
+        self.assertTrue(res["ok"], res)
+        final_reg = reg_file.read_text(encoding="utf-8")
+        self.assertIn('#WIRELESS_REGDOM="CN"', final_reg)
+        self.assertTrue(final_reg.strip().endswith('WIRELESS_REGDOM="JP"'), final_reg)
+        self.assertEqual(stat.S_IMODE(reg_file.stat().st_mode), 0o644)
+        self.assertEqual(list(reg_file.parent.glob("*.tmp")), [])
+        self.assertTrue(regdom_at_start and 'WIRELESS_REGDOM="JP"' in regdom_at_start[0])
+        self.assertTrue(any(c[:3] == ["/usr/sbin/iw", "reg", "set"] and c[3] == "JP" for c in calls), calls)
+
+    def test_m6_f4_hotspot_saved_persistence_migration_and_wake(self):
+        # Default path must live under /var/lib/bixi-owrt (survives reboot).
+        if "BIXI_HOTSPOT_SAVED" not in os.environ:
+            self.assertEqual(str(b.HOTSPOT_SAVED), "/var/lib/bixi-owrt/hotspot-saved.json")
+
+        # Legacy fallback + automatic migration to new persistent location.
+        new_saved = self.tmp / "persist/bixi-owrt/hotspot-saved.json"
+        legacy_saved = self.tmp / "run/bixi-owrt/hotspot-saved.json"
+        legacy_saved.parent.mkdir(parents=True)
+        legacy_cfg = {
+            "ssid": "MigratedNet",
+            "band": "a",
+            "standard": "7",
+            "security": "wpa2",
+            "hidden": False,
+            "password": "migratedpassword",
+        }
+        legacy_saved.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+        b.HOTSPOT_SAVED = new_saved
+        b.HOTSPOT_SAVED_LEGACY = legacy_saved
+
+        loaded = b._load_saved_hotspot_config()
+        self.assertEqual(loaded["ssid"], "MigratedNet")
+        self.assertTrue(new_saved.is_file())
+        self.assertEqual(stat.S_IMODE(new_saved.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(new_saved.read_text(encoding="utf-8"))["ssid"], "MigratedNet")
+
+        # Immediate _hotspot_idle_wake on hotspot_set(True/False) and hotspot_config_set().
+        fake_ctl = self.tmp / "bixi-hotspot-ctl"
+        fake_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_ctl.chmod(0o755)
+        b.HOTSPOT_CTL = str(fake_ctl)
+        b.HOTSPOT_DIR = self.tmp / "run/bixi-hotspot"
+        b.HOTSPOT_DIR.mkdir(parents=True)
+        b._run_cmd = lambda cmd, timeout=15.0: (0, "", "")
+        b._find_bin = lambda cfg, fb=(): str(fake_ctl) if cfg == str(fake_ctl) else None
+        b.read_hotspot_status = lambda: {"active": True, "ssid": "MigratedNet", "band": "a", "standard": "7", "security": "wpa2"}
+        b.hotspot_clients = lambda: {"clients_count": 0, "clients": []}
+
+        b._hotspot_idle_wake.clear()
+        r_on = b.hotspot_set(True)
+        self.assertTrue(r_on["ok"], r_on)
+        self.assertTrue(b._hotspot_idle_wake.is_set())
+
+        b._hotspot_idle_wake.clear()
+        r_off = b.hotspot_set(False)
+        self.assertTrue(r_off["ok"], r_off)
+        self.assertTrue(b._hotspot_idle_wake.is_set())
+
+        b._hotspot_idle_wake.clear()
+        r_cfg = b.hotspot_config_set({"enabled": False})
+        self.assertTrue(r_cfg["ok"], r_cfg)
+        self.assertTrue(b._hotspot_idle_wake.is_set())
+
+    def test_m6_f6_install_lpac_and_uninstall_cleanup(self):
+        install_text = (REPO / "bixi/install-bixi-openwrt.sh").read_text(encoding="utf-8")
+        uninstall_path = REPO / "bixi/uninstall-bixi-openwrt.sh"
+        uninstall_text = uninstall_path.read_text(encoding="utf-8")
+
+        subprocess.run(["bash", "-n", str(uninstall_path)], check=True)
+        subprocess.run(["sh", "-n", str(REPO / "bixi/overlay/usr/libexec/bixi-container-init")], check=True)
+
+        self.assertIn("/usr/local/bin/bixi-lpac", install_text)
+        self.assertIn("LPAC_SHA256=", install_text)
+        self.assertIn("--lpac-bin", install_text)
+        self.assertRegex(install_text, r"BIXI_LPAC_SHA256:-[0-9a-f]{64}")
+
+        for tbl in ("bixi_accel", "bixi_ttl", "bixi_owrt_guard"):
+            self.assertIn(tbl, uninstall_text)
+        self.assertIn("/usr/local/share/bixi-euicc", uninstall_text)
+        self.assertIn("/usr/local/bin/bixi-lpac", uninstall_text)
+        self.assertIn("bixi-owrt-guard.service", uninstall_text)
+        self.assertIn("--purge", uninstall_text)
+        self.assertIn("/var/lib/bixi-owrt", uninstall_text)
 
 
 if __name__ == "__main__":

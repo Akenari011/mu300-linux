@@ -18,29 +18,47 @@ THEME_SHA256="05f9015e0a4e2859f6a153f69e472f2984481490d4ce6db19b8a41bba7264f1e"
 AURORA_CONFIG_BASE="https://github.com/eamonxg/luci-app-aurora-config/releases/download/v1.2.5"
 AURORA_CONFIG_MANIFEST="${REPO_ROOT}/openwrt/aurora-config-packages.sha256"
 
+LPAC_BIN_DST="/usr/local/bin/bixi-lpac"
+LPAC_URL="${BIXI_LPAC_URL:-https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-lpac/bixi-lpac}"
+LPAC_SHA256="${BIXI_LPAC_SHA256:-e493177165b080d0c5f7b783b50d56789ec14401100e4187c8b82c936d20543f}"
+
 MACHINE_DIR="/var/lib/machines/openwrt"
 CACHE_DIR="${BIXI_OWRT_CACHE:-/var/cache/bixi-openwrt}"
+STATE_DIR="/var/lib/bixi-owrt"
 BRIDGE_DST="/usr/local/libexec/bixi-owrt-bridge.py"
 BRIDGE_UNIT="/etc/systemd/system/bixi-owrt-bridge.service"
+GUARD_UNIT="/etc/systemd/system/bixi-owrt-guard.service"
 OWRT_UNIT="/etc/systemd/system/bixi-openwrt.service"
 
 START_SERVICES=1
 FORCE_FRESH=0
 FORCE_UPGRADE=0
-for arg in "$@"; do
-    case "$arg" in
+LPAC_LOCAL_BIN=""
+SKIP_LPAC=0
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --no-start) START_SERVICES=0 ;;
         --fresh) FORCE_FRESH=1 ;;
         --upgrade) FORCE_UPGRADE=1 ;;
+        --skip-lpac) SKIP_LPAC=1 ;;
+        --lpac-bin)
+            shift
+            [ "$#" -gt 0 ] || { echo "ERROR: --lpac-bin requires a file path" >&2; exit 2; }
+            LPAC_LOCAL_BIN="$1"
+            ;;
+        --lpac-bin=*)
+            LPAC_LOCAL_BIN="${1#*=}"
+            ;;
         -h|--help)
-            echo "Usage: $0 [--no-start] [--upgrade|--fresh]"
+            echo "Usage: $0 [--no-start] [--upgrade|--fresh] [--lpac-bin <path>] [--skip-lpac]"
             exit 0
             ;;
         *)
-            echo "Unknown option: $arg" >&2
+            echo "Unknown option: $1" >&2
             exit 2
             ;;
     esac
+    shift
 done
 
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -285,8 +303,7 @@ systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
     mkdir -p /etc/config
     [ -f /etc/config/uhttpd ] || printf "config uhttpd main\n" > /etc/config/uhttpd
     uci -q delete uhttpd.main.listen_http || true
-    uci add_list uhttpd.main.listen_http="0.0.0.0:80"
-    uci add_list uhttpd.main.listen_http="[::]:80"
+    uci add_list uhttpd.main.listen_http="127.0.0.1:80"
     uci -q delete uhttpd.main.listen_https || true
     uci set uhttpd.main.redirect_https="0"
     uci commit uhttpd
@@ -325,17 +342,50 @@ chmod 0644 "$MACHINE_DIR/www/luci-static/resources/view/mu300/bixi_wifi.js" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/unisoc-euicc.json" \
     "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-bixi-wifi.json" \
     "$MACHINE_DIR/usr/share/luci/menu.d/unisoc-euicc.json"
-mkdir -p /run/bixi-owrt /run/bixi-hotspot
+if [ "$SKIP_LPAC" -eq 0 ]; then
+    if [ -n "$LPAC_LOCAL_BIN" ]; then
+        [ -s "$LPAC_LOCAL_BIN" ] || die "bixi-lpac binary not found: $LPAC_LOCAL_BIN"
+        log "Verifying local bixi-lpac SHA-256"
+        verify_sha256 "$LPAC_LOCAL_BIN" "$LPAC_SHA256"
+        install -Dm0755 "$LPAC_LOCAL_BIN" "$LPAC_BIN_DST"
+    else
+        LPAC_CACHE="${CACHE_DIR}/bixi-lpac"
+        download_verified "$LPAC_URL" "$LPAC_CACHE" "$LPAC_SHA256"
+        install -Dm0755 "$LPAC_CACHE" "$LPAC_BIN_DST"
+    fi
+    log "Installed verified bixi-lpac to $LPAC_BIN_DST"
+else
+    log "Skipping bixi-lpac installation (--skip-lpac)"
+fi
+
+install -d -m 0750 /run/bixi-owrt "$STATE_DIR"
+mkdir -p /run/bixi-hotspot
+
+cat > "$GUARD_UNIT" <<'EOF'
+[Unit]
+Description=Xiaomi bixi OpenWrt nftables HTTP :80 host guard
+After=network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/local/libexec/bixi-owrt-bridge.py --apply-guard
+ExecStop=-/usr/sbin/nft delete table inet bixi_owrt_guard
+
+[Install]
+WantedBy=multi-user.target
+EOF
 
 cat > "$BRIDGE_UNIT" <<'EOF'
 [Unit]
 Description=Xiaomi bixi OpenWrt QMI/dmail/SMS/hotspot control bridge
-After=network.target
+After=network.target bixi-owrt-guard.service
+Wants=bixi-owrt-guard.service
 
 [Service]
 Type=simple
 RuntimeDirectory=bixi-owrt
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0750
 ExecStart=/usr/bin/python3 /usr/local/libexec/bixi-owrt-bridge.py --socket /run/bixi-owrt/bridge.sock
 Restart=on-failure
 RestartSec=2
@@ -347,13 +397,17 @@ EOF
 cat > "$OWRT_UNIT" <<'EOF'
 [Unit]
 Description=Xiaomi bixi containerized OpenWrt 25.12.7 (LuCI Aurora + mu300)
-After=network-online.target bixi-owrt-bridge.service
+After=network-online.target bixi-owrt-bridge.service bixi-owrt-guard.service
 Requires=bixi-owrt-bridge.service
+Wants=bixi-owrt-guard.service
 
 [Service]
 Type=simple
-ExecStartPre=/usr/bin/mkdir -p /run/bixi-owrt /run/bixi-hotspot
-ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --drop-capability=CAP_NET_ADMIN,CAP_NET_RAW,CAP_SYS_ADMIN --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /usr/libexec/bixi-container-init
+Environment=BIXI_OWRT_LISTEN_LAN=0
+EnvironmentFile=-/etc/default/bixi-openwrt
+ExecStartPre=/usr/bin/install -d -m 0750 /run/bixi-owrt /var/lib/bixi-owrt
+ExecStartPre=/usr/bin/mkdir -p /run/bixi-hotspot
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --drop-capability=CAP_NET_ADMIN,CAP_NET_RAW,CAP_SYS_ADMIN --setenv=BIXI_OWRT_LISTEN_LAN=${BIXI_OWRT_LISTEN_LAN} --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /usr/libexec/bixi-container-init
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=15
@@ -365,13 +419,14 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable bixi-owrt-bridge.service bixi-openwrt.service
+systemctl enable bixi-owrt-guard.service bixi-owrt-bridge.service bixi-openwrt.service
 
 if [ "$START_SERVICES" -eq 1 ]; then
-    log "Starting bixi-owrt-bridge.service and bixi-openwrt.service"
+    log "Starting bixi-owrt-guard.service, bixi-owrt-bridge.service, and bixi-openwrt.service"
+    systemctl restart bixi-owrt-guard.service
     systemctl restart bixi-owrt-bridge.service
     systemctl restart bixi-openwrt.service
-    log "Done! Open http://127.0.0.1 (phone) or http://10.42.0.1 (hotspot clients)."
+    log "Done! Open http://127.0.0.1 (phone). Set BIXI_OWRT_LISTEN_LAN=1 in /etc/default/bixi-openwrt to also bind http://10.42.0.1 for hotspot clients."
 else
     log "Installed without starting (--no-start)."
 fi
