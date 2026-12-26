@@ -204,6 +204,7 @@ chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" \
     "$MACHINE_DIR/usr/libexec/rpcd/bixi-wifi"
 chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
+    "$MACHINE_DIR/usr/share/ucode/mu300/battery-history.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
     "$MACHINE_DIR/usr/share/rpcd/ucode/bixi_system.uc" \
     "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-bixi-wifi.json" \

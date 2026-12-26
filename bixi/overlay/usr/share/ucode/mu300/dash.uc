@@ -89,7 +89,7 @@ function bixi_power() {
         if(!exists(p) || rd(p+'/present')=='0')continue;
         let raw=rd(p+'/capacity'), cap=whole(raw,/^[0-9]+$/)?+raw:null;
         if(cap!=null && cap>=0 && cap<=100) {
-            let w=num(rd(p+'/charge_full')) || num(rd(p+'/energy_full')) || cell.nom;
+            let w=num(rd(p+'/energy_full')) || num(rd(p+'/charge_full')) || cell.nom;
             if(w<=0)w=cell.nom;
             wsum+=cap*w; wtot+=w; found++;
         }
