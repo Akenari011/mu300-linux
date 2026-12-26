@@ -195,7 +195,8 @@ chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/etc/init.d/bixi-modemd" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/action" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/data-sim" \
-    "$MACHINE_DIR/usr/libexec/unisoc-modem/lock"
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/lock" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/nfc"
 chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
     "$MACHINE_DIR/usr/share/rpcd/ucode/bixi_system.uc" \

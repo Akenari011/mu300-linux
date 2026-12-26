@@ -34,7 +34,10 @@ import json
 import os
 import re
 import signal
+import errno
+import socket
 import socketserver
+import struct
 import sqlite3
 import subprocess
 import sys
@@ -2056,6 +2059,143 @@ def read_sim_slots() -> dict[str, Any]:
     return {"ok": True, "active_slot": dmail_info.get("active_slot"), "slots": slots}
 
 
+
+# ------------------------------------------------------------------ NFC (SN220)
+
+_NFC_NETLINK_GENERIC = 16
+_NFC_NLMSG_ERROR = 2
+_NFC_NLMSG_DONE = 3
+_NFC_NLM_F_REQUEST = 0x01
+_NFC_NLM_F_ACK = 0x04
+_NFC_NLM_F_DUMP = 0x300
+_NFC_GENL_ID_CTRL = 0x10
+_NFC_CTRL_CMD_GETFAMILY = 3
+_NFC_CTRL_ATTR_FAMILY_ID = 1
+_NFC_CTRL_ATTR_FAMILY_NAME = 2
+_NFC_CMD_GET_DEVICE = 1
+_NFC_CMD_DEV_UP = 2
+_NFC_CMD_DEV_DOWN = 3
+_NFC_ATTR_DEVICE_INDEX = 1
+_NFC_ATTR_DEVICE_NAME = 2
+_NFC_ATTR_DEVICE_POWERED = 12
+_NFC_STATE_FILE = Path('/var/lib/bixi-owrt/nfc.json')
+_nfc_lock = threading.Lock()
+
+
+def _nfc_nla(attr_type: int, payload: bytes) -> bytes:
+    length = 4 + len(payload)
+    pad = (-length) & 3
+    return struct.pack('HH', length, attr_type) + payload + (b'\x00' * pad)
+
+
+def _nfc_parse_nlas(buf: bytes) -> dict[int, bytes]:
+    attrs: dict[int, bytes] = {}
+    off = 0
+    while off + 4 <= len(buf):
+        length, atype = struct.unpack_from('HH', buf, off)
+        if length < 4:
+            break
+        attrs[atype & 0x3FFF] = buf[off + 4 : off + length]
+        off += (length + 3) & ~3
+    return attrs
+
+
+def _nfc_genl_call(sock: socket.socket, seq: int, fam: int, cmd: int, attrs: bytes = b'', dump: bool = False) -> list[dict[int, bytes]]:
+    flags = _NFC_NLM_F_REQUEST | (_NFC_NLM_F_DUMP if dump else _NFC_NLM_F_ACK)
+    body = struct.pack('BBH', cmd, 1, 0) + attrs
+    hdr = struct.pack('IHHII', 16 + len(body), fam, flags, seq, 0)
+    sock.send(hdr + body)
+    rows: list[dict[int, bytes]] = []
+    while True:
+        data = sock.recv(16384)
+        off = 0
+        done = False
+        while off + 16 <= len(data):
+            mlen, mtype, _mflags, _mseq, _mpid = struct.unpack_from('IHHII', data, off)
+            payload = data[off + 16 : off + mlen]
+            off += (mlen + 3) & ~3
+            if mtype == _NFC_NLMSG_ERROR:
+                err = struct.unpack_from('i', payload, 0)[0]
+                if err != 0:
+                    raise OSError(-err, os.strerror(-err))
+                done = True
+            elif mtype == _NFC_NLMSG_DONE:
+                done = True
+            elif len(payload) >= 4:
+                rows.append(_nfc_parse_nlas(payload[4:]))
+        if done:
+            return rows
+
+
+def _nfc_query_device(sock: socket.socket) -> tuple[int, dict[str, Any]] | None:
+    fam_rows = _nfc_genl_call(sock, 1, _NFC_GENL_ID_CTRL, _NFC_CTRL_CMD_GETFAMILY, _nfc_nla(_NFC_CTRL_ATTR_FAMILY_NAME, b'nfc\x00'))
+    if not fam_rows or _NFC_CTRL_ATTR_FAMILY_ID not in fam_rows[0]:
+        return None
+    nfc_fam = struct.unpack('H', fam_rows[0][_NFC_CTRL_ATTR_FAMILY_ID])[0]
+    devs = _nfc_genl_call(sock, 2, nfc_fam, _NFC_CMD_GET_DEVICE, dump=True)
+    if not devs:
+        return None
+    da = devs[0]
+    idx = struct.unpack('I', da[_NFC_ATTR_DEVICE_INDEX])[0]
+    name = da.get(_NFC_ATTR_DEVICE_NAME, b'nfc0').rstrip(b'\x00').decode('utf-8', 'ignore') or 'nfc0'
+    powered = 1 if da.get(_NFC_ATTR_DEVICE_POWERED, b'\x00')[0] else 0
+    return nfc_fam, {'index': idx, 'device': name, 'enabled': powered}
+
+
+def nfc_get() -> dict[str, Any]:
+    """Read-only SN220 NFC adapter status over Linux NFC Generic Netlink."""
+    with _nfc_lock:
+        try:
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NFC_NETLINK_GENERIC)
+        except OSError:
+            return {'ok': True, 'supported': 0}
+        try:
+            sock.bind((0, 0))
+            sock.settimeout(3.0)
+            res = _nfc_query_device(sock)
+            if res is None:
+                return {'ok': True, 'supported': 0}
+            _, info = res
+            return {'ok': True, 'supported': 1, 'device': info['device'], 'enabled': info['enabled']}
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENODEV, errno.EAFNOSUPPORT, errno.EPROTONOSUPPORT):
+                return {'ok': True, 'supported': 0}
+            return {'ok': False, 'error': 'nfc_read_failed', 'detail': str(exc)}
+        finally:
+            sock.close()
+
+
+def nfc_set(enabled: bool) -> dict[str, Any]:
+    """Power ON/OFF SN220 nfc0 via NCI DEV_UP/DEV_DOWN (never touches FW or eSE)."""
+    want = 1 if enabled else 0
+    with _nfc_lock:
+        try:
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NFC_NETLINK_GENERIC)
+        except OSError:
+            return {'ok': False, 'error': 'nfc_unsupported'}
+        try:
+            sock.bind((0, 0))
+            sock.settimeout(5.0)
+            res = _nfc_query_device(sock)
+            if res is None:
+                return {'ok': False, 'error': 'nfc_unsupported'}
+            nfc_fam, info = res
+            if info['enabled'] != want:
+                cmd = _NFC_CMD_DEV_UP if want else _NFC_CMD_DEV_DOWN
+                _nfc_genl_call(sock, 3, nfc_fam, cmd, _nfc_nla(_NFC_ATTR_DEVICE_INDEX, struct.pack('I', info['index'])))
+            res2 = _nfc_query_device(sock)
+            actual = res2[1]['enabled'] if res2 else want
+            try:
+                _NFC_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+                _NFC_STATE_FILE.write_text(json.dumps({'enabled': actual, 'ts': int(time.time())}) + '\n', encoding='utf-8')
+            except OSError:
+                pass
+            return {'ok': True, 'supported': 1, 'device': info['device'], 'enabled': actual}
+        except OSError as exc:
+            return {'ok': False, 'error': 'nfc_apply_failed', 'detail': str(exc)}
+        finally:
+            sock.close()
+
 # ------------------------------------------------------------------ Dispatch
 
 def handle_request(req: Any) -> dict[str, Any]:
@@ -2103,9 +2243,11 @@ def handle_request(req: Any) -> dict[str, Any]:
         if slot is None:
             return {"ok": False, "error": "slot must be 0 or 1"}
         return lock_get(slot)
+    if action == "nfc_get":
+        return nfc_get()
 
     # Allowlisted control actions
-    if action in ("sms_send", "sms_delete", "hotspot_set", "data_set", "data_sim_set", "lock_set"):
+    if action in ("sms_send", "sms_delete", "hotspot_set", "data_set", "data_sim_set", "lock_set", "nfc_set"):
         if not ALLOW_CONTROL:
             return {"ok": False, "error": "control actions are disabled"}
         if action == "sms_send":
@@ -2138,6 +2280,11 @@ def handle_request(req: Any) -> dict[str, Any]:
             if slot is None:
                 return {"ok": False, "error": "slot must be 0 or 1"}
             return lock_set(slot, req.get("kind"), req.get("val"))
+        if action == "nfc_set":
+            on = _parse_bool(req.get("enabled"))
+            if on is None:
+                return {"ok": False, "error": "nfc_invalid"}
+            return nfc_set(on)
 
     return {"ok": False, "error": "unsupported action"}
 
