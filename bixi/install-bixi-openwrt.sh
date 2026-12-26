@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+# One-click Stage 1 installer for Xiaomi MIX Flip 2 (SM8750 / bixi)
+# Containerized OpenWrt 25.12.7 + Aurora 1.4.0 + luci-app-mu300
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+OWRT_VER="25.12.7"
+OWRT_TARBALL="openwrt-${OWRT_VER}-armsr-armv8-rootfs.tar.gz"
+OWRT_URL="https://downloads.openwrt.org/releases/${OWRT_VER}/targets/armsr/armv8/${OWRT_TARBALL}"
+OWRT_SHA256="ed4cf6fe00c0984c58f589e7f9588fcd91deff4dd354fb91610c19e962755472"
+
+THEME_APK="luci-theme-aurora-1.4.0-r20260920.apk"
+THEME_URL="https://github.com/eamonxg/luci-theme-aurora/releases/download/v1.4.0/${THEME_APK}"
+THEME_SHA256="05f9015e0a4e2859f6a153f69e472f2984481490d4ce6db19b8a41bba7264f1e"
+
+AURORA_CONFIG_BASE="https://github.com/eamonxg/luci-app-aurora-config/releases/download/v1.2.5"
+AURORA_CONFIG_MANIFEST="${REPO_ROOT}/openwrt/aurora-config-packages.sha256"
+
+MACHINE_DIR="/var/lib/machines/openwrt"
+CACHE_DIR="${BIXI_OWRT_CACHE:-/var/cache/bixi-openwrt}"
+BRIDGE_DST="/usr/local/libexec/bixi-owrt-bridge.py"
+BRIDGE_UNIT="/etc/systemd/system/bixi-owrt-bridge.service"
+OWRT_UNIT="/etc/systemd/system/bixi-openwrt.service"
+
+START_SERVICES=1
+for arg in "$@"; do
+    case "$arg" in
+        --no-start) START_SERVICES=0 ;;
+        -h|--help)
+            echo "Usage: $0 [--no-start]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+log() { echo "==> $*"; }
+
+[ "$(id -u)" -eq 0 ] || die "Run as root (sudo $0)."
+for cmd in curl sha256sum tar install systemd-nspawn systemctl python3; do
+    command -v "$cmd" >/dev/null 2>&1 || die "Missing required host command: $cmd"
+done
+[ -s "$AURORA_CONFIG_MANIFEST" ] || die "Missing Aurora manifest: $AURORA_CONFIG_MANIFEST"
+[ -d "${REPO_ROOT}/openwrt/luci-app-mu300" ] || die "Missing luci-app-mu300 directory"
+[ -d "${SCRIPT_DIR}/overlay" ] || die "Missing bixi/overlay directory"
+[ -s "${SCRIPT_DIR}/host/bixi-owrt-bridge.py" ] || die "Missing bixi-owrt-bridge.py"
+
+verify_sha256() {
+    local file="$1" want="$2" got
+    got="$(sha256sum "$file" | awk '{print $1}')"
+    [ "$got" = "$want" ] || die "SHA-256 mismatch for $file (expected $want, got $got)"
+}
+
+download_verified() {
+    local url="$1" dst="$2" want="$3"
+    if [ -s "$dst" ]; then
+        if [ "$(sha256sum "$dst" | awk '{print $1}')" = "$want" ]; then
+            log "Using verified cache: $(basename "$dst")"
+            return 0
+        fi
+        rm -f "$dst"
+    fi
+    log "Downloading $(basename "$dst")"
+    local part="${dst}.part.$$"
+    curl -fL --retry 3 -o "$part" "$url" || { rm -f "$part"; die "Download failed: $url"; }
+    verify_sha256 "$part" "$want"
+    mv -f "$part" "$dst"
+}
+
+mkdir -p "$CACHE_DIR"
+
+# 1. Download and verify OpenWrt rootfs, Aurora theme, and Aurora config APKs.
+TARBALL_PATH="${CACHE_DIR}/${OWRT_TARBALL}"
+THEME_PATH="${CACHE_DIR}/${THEME_APK}"
+download_verified "$OWRT_URL" "$TARBALL_PATH" "$OWRT_SHA256"
+download_verified "$THEME_URL" "$THEME_PATH" "$THEME_SHA256"
+
+AURORA_CONFIG_APKS=()
+while read -r expected pkg; do
+    [ -n "${pkg:-}" ] || continue
+    dst="${CACHE_DIR}/${pkg}"
+    download_verified "${AURORA_CONFIG_BASE}/${pkg}" "$dst" "$expected"
+    AURORA_CONFIG_APKS+=("$dst")
+done < "$AURORA_CONFIG_MANIFEST"
+
+# 2. Stop existing container cleanly if reinstalling.
+if systemctl is-active --quiet bixi-openwrt.service 2>/dev/null; then
+    log "Stopping running bixi-openwrt.service"
+    systemctl stop bixi-openwrt.service
+fi
+
+# 3. Extract OpenWrt rootfs strictly into /var/lib/machines/openwrt.
+log "Extracting OpenWrt ${OWRT_VER} rootfs to ${MACHINE_DIR}"
+[ "$MACHINE_DIR" = "/var/lib/machines/openwrt" ] || die "Refusing unexpected MACHINE_DIR: $MACHINE_DIR"
+rm -rf "$MACHINE_DIR"
+mkdir -p "$MACHINE_DIR"
+tar -xzf "$TARBALL_PATH" -C "$MACHINE_DIR" --numeric-owner
+mkdir -p "$MACHINE_DIR/proc" "$MACHINE_DIR/sys" "$MACHINE_DIR/dev" "$MACHINE_DIR/tmp" \
+    "$MACHINE_DIR/run" "$MACHINE_DIR/run/bixi-owrt" "$MACHINE_DIR/run/bixi-hotspot" \
+    "$MACHINE_DIR/var/lock"
+chmod 1777 "$MACHINE_DIR/tmp"
+
+# Provide temporary DNS for apk inside the container.
+if [ -e /etc/resolv.conf ]; then
+    rm -f "$MACHINE_DIR/etc/resolv.conf"
+    cp -L /etc/resolv.conf "$MACHINE_DIR/etc/resolv.conf"
+fi
+
+# 4. Install packages via apk inside systemd-nspawn (no Docker, no host mutation).
+log "Installing LuCI, ucode modules, and Aurora packages inside container"
+PKG_STAGE="$MACHINE_DIR/tmp/bixi-apks"
+mkdir -p "$PKG_STAGE"
+cp "$THEME_PATH" "$PKG_STAGE/luci-theme-aurora.apk"
+for f in "${AURORA_CONFIG_APKS[@]}"; do
+    cp "$f" "$PKG_STAGE/$(basename "$f")"
+done
+
+systemd-nspawn --quiet --directory="$MACHINE_DIR" --network-host /bin/sh -e -c '
+    apk update
+    apk add --no-cache \
+        luci luci-i18n-base-zh-cn \
+        ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop \
+        ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-socket \
+        rpcd-mod-ucode jsonfilter flock curl ca-bundle
+    apk add --allow-untrusted /tmp/bixi-apks/*.apk
+    apk del procd-ujail procd-seccomp >/dev/null 2>&1 || true
+'
+rm -rf "$PKG_STAGE"
+
+# 5. Install full luci-app-mu300 and bixi/overlay.
+log "Installing luci-app-mu300 and bixi/overlay"
+MU300_SRC="${REPO_ROOT}/openwrt/luci-app-mu300"
+mkdir -p "$MACHINE_DIR/www" "$MACHINE_DIR/usr/lib/lua/luci/i18n"
+cp -a "${MU300_SRC}/htdocs/." "$MACHINE_DIR/www/"
+cp -a "${MU300_SRC}/root/." "$MACHINE_DIR/"
+cp -a "${MU300_SRC}/lmo/." "$MACHINE_DIR/usr/lib/lua/luci/i18n/"
+
+chmod 0755 "$MACHINE_DIR"/etc/init.d/* "$MACHINE_DIR"/usr/libexec/rpcd/* \
+    "$MACHINE_DIR"/usr/libexec/unisoc-modem/* 2>/dev/null || true
+chmod 0644 "$MACHINE_DIR"/usr/share/rpcd/ucode/*.uc "$MACHINE_DIR"/usr/share/ucode/mu300/*.uc 2>/dev/null || true
+chmod 0600 "$MACHINE_DIR"/etc/config/unisoc_apn "$MACHINE_DIR"/etc/config/mu300-charge 2>/dev/null || true
+
+cp -a "${SCRIPT_DIR}/overlay/." "$MACHINE_DIR/"
+chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-modemd" "$MACHINE_DIR/etc/init.d/bixi-modemd"
+chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
+    "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
+    "$MACHINE_DIR/etc/config/unisoc_modem"
+
+# 6. Disable conflicting container networking/firewall/Unisoc init scripts.
+log "Configuring container services and uhttpd (:80, Aurora theme)"
+for svc in dnsmasq firewall odhcpd netifd \
+    unisoc-ttl mu300-charge unisoc-modem-ui unisoc-wifi-sleep \
+    unisoc-cpu unisoc-cpu-cores unisoc-cpu-idle \
+    unisoc-network-performance unisoc-sms-forward; do
+    rm -f "$MACHINE_DIR/etc/rc.d/S"[0-9]*"${svc}" "$MACHINE_DIR/etc/rc.d/K"[0-9]*"${svc}"
+done
+
+# Ensure core Stage 1 services are enabled on boot.
+mkdir -p "$MACHINE_DIR/etc/rc.d"
+ln -sf ../init.d/ubusd "$MACHINE_DIR/etc/rc.d/S10ubusd" 2>/dev/null || true
+ln -sf ../init.d/rpcd "$MACHINE_DIR/etc/rc.d/S12rpcd"
+ln -sf ../init.d/uhttpd "$MACHINE_DIR/etc/rc.d/S50uhttpd"
+ln -sf ../init.d/bixi-modemd "$MACHINE_DIR/etc/rc.d/S94bixi-modemd"
+ln -sf ../init.d/unisoc-battery-history "$MACHINE_DIR/etc/rc.d/S96unisoc-battery-history"
+ln -sf ../init.d/unisoc-traffic "$MACHINE_DIR/etc/rc.d/S96unisoc-traffic"
+
+# Configure uhttpd on :80 and Aurora default theme via uci inside container.
+systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
+    uci set uhttpd.main.listen_http="0.0.0.0:80 [::]:80"
+    uci -q delete uhttpd.main.listen_https || true
+    uci set uhttpd.main.redirect_https="0"
+    uci commit uhttpd
+    uci set luci.main.mediaurlbase="/luci-static/aurora"
+    uci set luci.main.lang="zh_cn"
+    uci commit luci
+    uci set system.@system[0].hostname="bixi-openwrt"
+    uci commit system
+    rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
+'
+
+# Validate key container assets.
+[ -s "$MACHINE_DIR/www/luci-static/aurora/main.css" ] || die "Aurora theme assets missing"
+[ -s "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" ] || die "dash.uc missing"
+[ -x "$MACHINE_DIR/usr/libexec/bixi-modemd" ] || die "bixi-modemd missing"
+
+# 7. Install host bridge and systemd units.
+log "Installing host bridge and systemd units"
+install -Dm755 "${SCRIPT_DIR}/host/bixi-owrt-bridge.py" "$BRIDGE_DST"
+python3 -m py_compile "$BRIDGE_DST"
+mkdir -p /run/bixi-owrt /run/bixi-hotspot
+
+cat > "$BRIDGE_UNIT" <<'EOF'
+[Unit]
+Description=Xiaomi bixi OpenWrt read-only QMI/hotspot bridge
+After=network.target
+
+[Service]
+Type=simple
+RuntimeDirectory=bixi-owrt
+RuntimeDirectoryMode=0755
+ExecStart=/usr/bin/python3 /usr/local/libexec/bixi-owrt-bridge.py --socket /run/bixi-owrt/bridge.sock
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat > "$OWRT_UNIT" <<'EOF'
+[Unit]
+Description=Xiaomi bixi containerized OpenWrt 25.12.7 (LuCI Aurora + mu300)
+After=network-online.target bixi-owrt-bridge.service
+Requires=bixi-owrt-bridge.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/mkdir -p /run/bixi-owrt /run/bixi-hotspot
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --machine=openwrt --directory=/var/lib/machines/openwrt --network-host --capability=CAP_NET_ADMIN --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot --bind-ro=/sys/class/power_supply:/sys/class/power_supply --bind-ro=/sys/class/thermal:/sys/class/thermal --bind-ro=/sys/devices/system/cpu/cpufreq:/sys/devices/system/cpu/cpufreq /sbin/init
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable bixi-owrt-bridge.service bixi-openwrt.service
+
+if [ "$START_SERVICES" -eq 1 ]; then
+    log "Starting bixi-owrt-bridge.service and bixi-openwrt.service"
+    systemctl restart bixi-owrt-bridge.service
+    systemctl restart bixi-openwrt.service
+    log "Done! Open http://127.0.0.1 (phone) or http://10.42.0.1 (hotspot clients)."
+else
+    log "Installed without starting (--no-start)."
+fi
