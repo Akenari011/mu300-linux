@@ -5,7 +5,9 @@
       "ubus": {
         "bixi-wifi": [
           "get",
-          "clients"
+          "clients",
+          "qr",
+          "idle_get"
         ]
       }
     },
@@ -13,7 +15,8 @@
       "ubus": {
         "bixi-wifi": [
           "set",
-          "kick"
+          "kick",
+          "idle_set"
         ]
       }
     }

@@ -54,6 +54,9 @@ done
 [ -d "${REPO_ROOT}/openwrt/luci-app-mu300" ] || die "Missing luci-app-mu300 directory"
 [ -d "${SCRIPT_DIR}/overlay" ] || die "Missing bixi/overlay directory"
 [ -s "${SCRIPT_DIR}/host/bixi-owrt-bridge.py" ] || die "Missing bixi-owrt-bridge.py"
+for cert in gsma china entrust; do
+    [ -s "${SCRIPT_DIR}/euicc/trust/${cert}.pem" ] || die "Missing eUICC trust certificate: ${cert}.pem"
+done
 
 verify_sha256() {
     local file="$1" want="$2" got
@@ -224,6 +227,8 @@ chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/cpu" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/cpu-cores" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/traffic-policy" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/euicc" \
+    "$MACHINE_DIR/usr/libexec/rpcd/unisoc-euicc" \
     "$MACHINE_DIR/usr/libexec/rpcd/bixi-wifi"
 chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/battery-history.uc" \
@@ -233,6 +238,9 @@ chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-bixi-wifi.json" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/luci-app-bixi-wifi.json" \
     "$MACHINE_DIR/www/luci-static/resources/view/mu300/bixi_wifi.js" \
+    "$MACHINE_DIR/www/luci-static/resources/view/mu300/euicc.js" \
+    "$MACHINE_DIR/usr/share/luci/menu.d/unisoc-euicc.json" \
+    "$MACHINE_DIR/usr/share/rpcd/acl.d/unisoc-euicc.json" \
     "$MACHINE_DIR/etc/config/unisoc_modem"
 
 # Restore preserved user configs and state on in-place upgrade.
@@ -307,6 +315,16 @@ systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
 log "Installing host bridge and systemd units"
 install -Dm755 "${SCRIPT_DIR}/host/bixi-owrt-bridge.py" "$BRIDGE_DST"
 python3 -m py_compile "$BRIDGE_DST"
+for cert in gsma china entrust; do
+    install -Dm0644 "${SCRIPT_DIR}/euicc/trust/${cert}.pem" "/usr/local/share/bixi-euicc/trust/${cert}.pem"
+done
+install -Dm0644 "${SCRIPT_DIR}/euicc/bixi-lpac-qmi-qrtr.c" "/usr/local/share/bixi-euicc/src/bixi-lpac-qmi-qrtr.c"
+chmod 0644 "$MACHINE_DIR/www/luci-static/resources/view/mu300/bixi_wifi.js" \
+    "$MACHINE_DIR/www/luci-static/resources/view/mu300/euicc.js" \
+    "$MACHINE_DIR/usr/share/rpcd/acl.d/luci-app-bixi-wifi.json" \
+    "$MACHINE_DIR/usr/share/rpcd/acl.d/unisoc-euicc.json" \
+    "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-bixi-wifi.json" \
+    "$MACHINE_DIR/usr/share/luci/menu.d/unisoc-euicc.json"
 mkdir -p /run/bixi-owrt /run/bixi-hotspot
 
 cat > "$BRIDGE_UNIT" <<'EOF'

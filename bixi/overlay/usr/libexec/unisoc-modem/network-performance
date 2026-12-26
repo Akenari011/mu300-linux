@@ -1,8 +1,27 @@
 #!/bin/sh
-# Global TCP congestion control via host bixi-owrt bridge; container does not need NET_ADMIN.
+# TCP congestion control and software flow offload via the host bixi-owrt bridge.
 set -u
 export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/usr/bin:/sbin:/bin"
 BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+
+offload_reply() {
+    /usr/bin/ucode -e '
+        import * as fs from "fs";
+        let raw = fs.stdin.read(262145) || "";
+        let obj = null;
+        try { obj = json(raw); } catch (e) {}
+        if (type(obj) != "object") { print("{\"ok\":false,\"error\":\"offload_read_failed\"}\n"); exit(0); }
+        if (!obj.ok) { print(sprintf("%J\n", obj)); exit(0); }
+        print(sprintf("%J\n", {
+            ok: true, supported: true,
+            enabled: !!obj.flow_offload,
+            flow_offload: !!obj.flow_offload,
+            flow_active: !!obj.flow_active,
+            flow_paused_for_mihomo: !!obj.flow_paused_for_mihomo,
+            flow_devices: obj.flow_devices || []
+        }));
+    '
+}
 
 action=${1:-get}
 case "$action" in
@@ -21,10 +40,24 @@ case "$action" in
         exec "$BRIDGE_CALL" "$req" 15000
         ;;
     offload_get)
-        printf '{"ok":true,"supported":false,"enabled":false}\n'
+        out=$("$BRIDGE_CALL" '{"action":"accel_get"}' 15000 2>/dev/null) || true
+        [ -n "$out" ] || out='{"ok":false,"error":"offload_read_failed"}'
+        printf '%s' "$out" | offload_reply
+        exit 0
         ;;
     offload_apply)
-        printf '{"ok":false,"supported":false,"enabled":false,"error":"offload_unsupported"}\n'
+        req=$(/usr/bin/ucode -e '
+            import * as fs from "fs";
+            let raw = fs.stdin.read(8193) || "";
+            let obj = null;
+            try { obj = json(raw); } catch (e) {}
+            if (type(obj) != "object" || type(obj.enabled) != "bool") exit(2);
+            print(sprintf("%J", { action: "accel_set", enabled: obj.enabled, flow_offload: obj.enabled }));
+        ' 2>/dev/null) || { echo '{"ok":false,"error":"offload_invalid"}'; exit 0; }
+        out=$("$BRIDGE_CALL" "$req" 30000 2>/dev/null) || true
+        [ -n "$out" ] || out='{"ok":false,"error":"offload_apply_failed"}'
+        printf '%s' "$out" | offload_reply
+        exit 0
         ;;
     *) exit 2 ;;
 esac

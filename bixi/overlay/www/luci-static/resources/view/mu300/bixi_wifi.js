@@ -7,6 +7,9 @@ var callGet = rpc.declare({ object: 'bixi-wifi', method: 'get', nobatch: true, e
 var callClients = rpc.declare({ object: 'bixi-wifi', method: 'clients', nobatch: true, expect: { '': {} } });
 var callSet = rpc.declare({ object: 'bixi-wifi', method: 'set', nobatch: true, params: ['enabled', 'ssid', 'password', 'band', 'standard', 'security', 'hidden', 'country', 'txpower'], expect: { '': {} } });
 var callKick = rpc.declare({ object: 'bixi-wifi', method: 'kick', nobatch: true, params: ['mac'], expect: { '': {} } });
+var callQr = rpc.declare({ object: 'bixi-wifi', method: 'qr', nobatch: true, expect: { '': {} } });
+var callIdleGet = rpc.declare({ object: 'bixi-wifi', method: 'idle_get', nobatch: true, expect: { '': {} } });
+var callIdleSet = rpc.declare({ object: 'bixi-wifi', method: 'idle_set', params: ['minutes'], nobatch: true, expect: { '': {} } });
 
 function fmtBytes(n) {
 	if (n == null || isNaN(Number(n)) || Number(n) < 0) return '--';
@@ -45,7 +48,8 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(callGet(), {}),
-			L.resolveDefault(callClients(), {})
+			L.resolveDefault(callClients(), {}),
+			L.resolveDefault(callIdleGet(), {})
 		]);
 	},
 	render: function(results) {
@@ -53,6 +57,7 @@ return view.extend({
 		M.localizeMenu();
 		var initialCfg = Array.isArray(results) ? results[0] : (results || {});
 		var initialClients = Array.isArray(results) ? results[1] : null;
+		var initialIdle = Array.isArray(results) ? results[2] : {};
 		var root = document.createElement('div');
 		root.className = 'mud';
 		root.innerHTML = `
@@ -78,13 +83,18 @@ return view.extend({
 .bw-mono{font-family:monospace;font-size:.8rem}
 .bw-muted{font-size:.76rem;color:var(--text-muted,#999)}
 .bw-empty{text-align:center;padding:26px 10px;color:var(--text-muted,#999)}
+.bw-modal{position:fixed;inset:0;z-index:20000;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;padding:20px}
+.bw-modal[hidden]{display:none}
+.bw-modal-card{max-width:420px;width:100%;padding:22px;border-radius:14px;background:var(--surface,var(--background,#fff));color:var(--text,var(--text-color,#222));box-shadow:0 16px 48px rgba(0,0,0,.35);text-align:center}
+.bw-modal-card img{display:block;width:280px;height:280px;max-width:100%;margin:14px auto;image-rendering:pixelated;background:#fff;padding:8px;border-radius:8px}
+.bw-qr-text{word-break:break-all;white-space:pre-wrap;font-size:.78rem;padding:10px;background:rgba(127,127,127,.12);border-radius:8px;user-select:all}
 @media(max-width:900px){.bw-stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.bw-grid{grid-template-columns:1fr}}
 </style>
 <section class="mud-card">
  <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
   <div><h3 style="margin:0">无线热点状态</h3><div class="bw-muted" style="margin-top:4px">MIX Flip 2 · Wi-Fi 7 SoftAP（与系统热点底层一致）</div></div>
-  <div style="display:flex;gap:10px;align-items:center"><span id="bw-state-badge" class="bw-badge off">已关闭</span><button class="mud-btn" id="bw-refresh" type="button">刷新</button></div>
+  <div style="display:flex;gap:10px;align-items:center"><span id="bw-state-badge" class="bw-badge off">已关闭</span><button class="mud-btn" id="bw-qr" type="button">扫码连 Wi-Fi</button><button class="mud-btn" id="bw-refresh" type="button">刷新</button></div>
  </div>
  <div class="bw-stat-grid">
   <div class="bw-stat"><div class="bw-stat-k">SSID</div><div class="bw-stat-v" id="bw-s-ssid">--</div></div>
@@ -130,7 +140,15 @@ return view.extend({
   </table>
  </div>
  <div class="mud-note" id="bw-msg" style="margin-top:12px" role="status" aria-live="polite">--</div>
-</section>`;
+</section>
+<div class="bw-modal" id="bw-qr-modal" hidden>
+ <div class="bw-modal-card" role="dialog" aria-modal="true" aria-labelledby="bw-qr-title">
+  <h3 id="bw-qr-title" style="margin-top:0">扫码连接 Wi-Fi</h3>
+  <div class="bw-muted" id="bw-qr-ssid">--</div>
+  <div id="bw-qr-body"></div>
+  <div style="margin-top:14px"><button class="mud-btn" id="bw-qr-close" type="button">关闭</button></div>
+ </div>
+</div>`;
 
 		var q = function(id) { return root.querySelector('#bw-' + id); };
 		var busy = false, clientsBusy = false, lastTxPreset = 'auto';
@@ -293,6 +311,67 @@ return view.extend({
 			}).finally(function() { busy = false; });
 		};
 		q('clients-refresh').onclick = function() { refreshClients(false); };
+
+		function paintIdle(data) {
+			var m = data && data.minutes != null ? Number(data.minutes) : 0;
+			ensureOption(q('idle'), String(m), m + ' 分钟无客户端后休眠');
+			q('idle').value = String(m);
+		}
+		paintIdle(initialIdle);
+
+		q('idle').onchange = function() {
+			var minutes = Number(q('idle').value);
+			q('idle').disabled = true;
+			callIdleSet(minutes).then(function(r) {
+				if (r && r.ok) {
+					paintIdle(r);
+					M.toast(minutes ? ('无客户端自动休眠已设为 ' + minutes + ' 分钟') : '已关闭无客户端自动休眠', 'success');
+				} else {
+					M.toast((r && r.error) || '自动休眠设置保存失败', 'error');
+					callIdleGet().then(paintIdle);
+				}
+			}).catch(function(e) {
+				M.toast('自动休眠设置失败：' + e.message, 'error');
+			}).finally(function() { q('idle').disabled = false; });
+		};
+
+		function closeQrModal() { q('qr-modal').hidden = true; }
+		q('qr-close').onclick = closeQrModal;
+		q('qr-modal').onclick = function(ev) { if (ev.target === q('qr-modal')) closeQrModal(); };
+		q('qr').onclick = function() {
+			var modal = q('qr-modal'), bodyEl = q('qr-body');
+			bodyEl.textContent = '正在生成二维码…';
+			modal.hidden = false;
+			callQr().then(function(r) {
+				bodyEl.textContent = '';
+				if (!r || !r.ok) {
+					bodyEl.textContent = '生成失败：' + ((r && r.error) || '请确认热点配置已保存');
+					return;
+				}
+				setText('qr-ssid', r.ssid || '');
+				if (r.png_base64) {
+					var img = document.createElement('img');
+					img.alt = 'Wi-Fi 连接二维码';
+					img.src = 'data:image/png;base64,' + r.png_base64;
+					bodyEl.appendChild(img);
+					var tip = document.createElement('div');
+					var tipText = document.createTextNode('使用手机相机或另一台设备扫码连接（二维码包含热点密码，请勿公开分享）。');
+					tip.appendChild(tipText);
+					tip.className = 'bw-muted';
+					bodyEl.appendChild(tip);
+				} else {
+					var note = document.createElement('p');
+					note.className = 'bw-muted';
+					note.textContent = '宿主机未安装 qrencode，暂不能直接渲染 PNG；以下为标准 Wi-Fi 二维码文本：';
+					var pre = document.createElement('div');
+					pre.className = 'bw-qr-text';
+					pre.textContent = r.qr_text || '';
+					bodyEl.append(note, pre);
+				}
+			}).catch(function(e) {
+				bodyEl.textContent = '二维码请求失败：' + e.message;
+			});
+		};
 
 		q('apply').onclick = function() {
 			if (busy) return;

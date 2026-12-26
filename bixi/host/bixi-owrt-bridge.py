@@ -14,6 +14,8 @@ Read actions:
   - {"action": "sms_show", "slot": 0|1, "id": <int>}
   - {"action": "sms_sync", "slot": 0|1}
   - {"action": "lock_get", "slot": 0|1}
+  - {"action": "accel_get"} / {"action": "hotspot_qr"} / {"action": "hotspot_idle_get"}
+  - {"action": "plmn_scan", "slot": 0|1, "rat": "auto|nr|lte"}
 
 Allowlisted control actions (disabled when BIXI_ALLOW_CONTROL=0):
   - {"action": "sms_send", "slot": 0|1, "num": "<digits>", "text": "<msg>"}
@@ -29,6 +31,10 @@ Allowlisted control actions (disabled when BIXI_ALLOW_CONTROL=0):
   - {"action": "cpu_cores_apply", "payload": {...}}
   - {"action": "usb_role_set", "role": "host|device"}
   - {"action": "radio_set", "on": true|false}
+  - {"action": "accel_set", "enabled": bool, "flow_offload": bool, ...}
+  - {"action": "lock_set", "kind": "lte|nr|auto_apply"} / {"action": "plmn_set"}
+  - {"action": "hotspot_idle_set", "minutes": 0|5..120}
+  - eUICC direct and euicc_job_* lifecycle actions (QRTR lpac backend)
 
 Read-only additions: hotspot_clients, ttl_get, netperf_get, cpu_get, cpu_cores_get.
 Persisted host settings are replayed from /var/lib/bixi-owrt/*.json at startup.
@@ -39,12 +45,19 @@ Pure Python 3 standard library. Strict argument allowlists, no shell execution.
 from __future__ import annotations
 
 import argparse
+import base64
+import contextlib
 import datetime as _dt
+import fcntl
+import hashlib
+import hmac
 import json
 import os
+import queue
 import re
 import signal
 import errno
+import shutil
 import socket
 import socketserver
 import struct
@@ -91,6 +104,11 @@ _dmail_cache: tuple[float, dict[str, Any]] | None = None
 _ident_cache: dict[int, tuple[float, dict[str, Any]]] = {}
 _imei_cache: tuple[float, list[str | None]] | None = None
 _last_reg_state: dict[int, str] = {0: "unknown", 1: "unknown"}
+_band_caps_cache: dict[int, tuple[float, dict[str, str]]] = {}
+PROC_DIR = Path(os.environ.get("BIXI_PROC_DIR", "/proc"))
+PROC_INTERRUPTS = Path(os.environ.get("BIXI_PROC_INTERRUPTS", "/proc/interrupts"))
+PROC_IRQ_DIR = Path(os.environ.get("BIXI_PROC_IRQ_DIR", "/proc/irq"))
+POWER_SUPPLY_DIR = Path(os.environ.get("BIXI_POWER_SUPPLY_DIR", "/sys/class/power_supply"))
 
 
 def _opt_int(val: str | None) -> int | None:
@@ -1948,6 +1966,203 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
             return {'ok': False, 'error': err_tx or '发射功率设置失败', 'config': hotspot_config_get()}
     return {'ok': True, 'config': hotspot_config_get()}
 
+
+# ---- Wi-Fi QR code and idle auto-sleep ----
+
+HOTSPOT_IDLE_FILE = Path(os.environ.get("BIXI_HOTSPOT_IDLE_STATE", "/var/lib/bixi-owrt/hotspot-idle.json"))
+_hotspot_idle_lock = threading.Lock()
+_hotspot_idle_rt: dict[str, float | None] = {"active_since": None, "zero_since": None, "last_stop": None}
+_hotspot_idle_wake = threading.Event()
+
+
+def _wifi_qr_escape(value: str) -> str:
+    out: list[str] = []
+    for ch in value:
+        if ch in ('\\', ';', ',', ':', '"'):
+            out.append('\\')
+        out.append(ch)
+    return ''.join(out)
+
+
+def hotspot_qr() -> dict[str, Any]:
+    """Build a standard WIFI: QR payload without ever logging credentials."""
+    saved = _load_saved_hotspot_config()
+    live = _capture_hotspot_config() or {}
+    cfg = {**saved, **live}
+    ssid = str(cfg.get('ssid') or '')
+    if not ssid or any(ord(c) < 32 or ord(c) == 127 for c in ssid) or len(ssid.encode('utf-8')) > 32:
+        return {'ok': False, 'error': 'no valid hotspot SSID available'}
+    sec_name = str(cfg.get('security') or 'wpa2').lower()
+    is_open = sec_name == 'open'
+    pw = str(cfg.get('password') or '')
+    if not is_open and not pw:
+        return {'ok': False, 'error': 'hotspot password unavailable'}
+    qr_type = 'nopass' if is_open else 'WPA'
+    parts = [f"WIFI:T:{qr_type}", f"S:{_wifi_qr_escape(ssid)}"]
+    if not is_open:
+        parts.append(f"P:{_wifi_qr_escape(pw)}")
+    if cfg.get('hidden'):
+        parts.append("H:true")
+    qr_text = ';'.join(parts) + ';;'
+
+    result: dict[str, Any] = {
+        'ok': True,
+        'ssid': ssid,
+        'security': 'open' if is_open else sec_name,
+        'hidden': bool(cfg.get('hidden')),
+        'qr_text': qr_text,
+        'qr_format': 'wifi',
+        'png_base64': None,
+        'mime': None,
+    }
+    qrencode = _find_bin('qrencode', ('/usr/bin/qrencode', '/usr/local/bin/qrencode'))
+    if qrencode:
+        try:
+            # Feed payload via stdin so the passphrase never appears in argv or logs.
+            proc = subprocess.run(
+                [qrencode, '-t', 'PNG', '-o', '-', '-s', '6', '-m', '2'],
+                input=qr_text.encode('utf-8'), capture_output=True, timeout=10.0,
+                check=False, env=SAFE_ENV,
+            )
+            if proc.returncode == 0 and proc.stdout.startswith(b'\x89PNG\r\n\x1a\n'):
+                result['png_base64'] = base64.b64encode(proc.stdout).decode('ascii')
+                result['mime'] = 'image/png'
+            else:
+                result['png_error'] = 'qrencode render failed'
+        except (OSError, subprocess.TimeoutExpired):
+            result['png_error'] = 'qrencode render unavailable'
+    return result
+
+
+def _valid_idle_minutes(raw: Any) -> int | None:
+    val: int | None = None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        val = raw
+    elif isinstance(raw, str) and re.fullmatch(r'\d{1,3}', raw.strip()):
+        val = int(raw.strip())
+    if val is None or (val != 0 and not 5 <= val <= 120):
+        return None
+    return val
+
+
+def _is_external_power() -> bool:
+    try:
+        entries = list(POWER_SUPPLY_DIR.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        try:
+            kind = (entry / 'type').read_text(encoding='utf-8').strip().lower()
+            if kind == 'battery':
+                status = (entry / 'status').read_text(encoding='utf-8').strip().lower()
+                if status == 'charging':
+                    return True
+            elif (entry / 'online').is_file() and (entry / 'online').read_text(encoding='utf-8').strip() == '1':
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def hotspot_idle_get() -> dict[str, Any]:
+    saved = _read_json_file(HOTSPOT_IDLE_FILE) or {}
+    minutes = _valid_idle_minutes(saved.get('minutes', 0))
+    if minutes is None:
+        minutes = 0
+    with _hotspot_idle_lock:
+        active_since = _hotspot_idle_rt.get('active_since')
+        last_stop = _hotspot_idle_rt.get('last_stop')
+    return {
+        'ok': True,
+        'minutes': minutes,
+        'enabled': minutes > 0,
+        'active_for_sec': max(0, int(time.monotonic() - active_since)) if active_since else 0,
+        'last_stop_ts': int(last_stop) if last_stop else None,
+        'charging': _is_external_power(),
+    }
+
+
+def hotspot_idle_set(minutes: Any) -> dict[str, Any]:
+    val = _valid_idle_minutes(minutes)
+    if val is None:
+        return {'ok': False, 'error': 'minutes must be 0 or 5..120'}
+    try:
+        _write_json_file(HOTSPOT_IDLE_FILE, {'minutes': val})
+    except OSError:
+        return {'ok': False, 'error': 'failed to save hotspot idle setting'}
+    if val == 0:
+        with _hotspot_idle_lock:
+            _hotspot_idle_rt.update(active_since=None, zero_since=None)
+    _hotspot_idle_wake.set()
+    return hotspot_idle_get()
+
+
+def _hotspot_idle_tick(now: float | None = None) -> bool:
+    saved = _read_json_file(HOTSPOT_IDLE_FILE) or {}
+    minutes = _valid_idle_minutes(saved.get('minutes', 0))
+    if not minutes:
+        return False
+    now_mono = time.monotonic() if now is None else now
+    st = read_hotspot_status()
+    active = bool(st.get('active'))
+    with _hotspot_idle_lock:
+        if not active:
+            _hotspot_idle_rt.update(active_since=None, zero_since=None)
+            return False
+        if _hotspot_idle_rt.get('active_since') is None:
+            _hotspot_idle_rt['active_since'] = now_mono
+        active_for = now_mono - float(_hotspot_idle_rt['active_since'])
+    if active_for < 300.0:
+        return False
+    if _is_external_power():
+        return False
+
+    clients_info = hotspot_clients() if st.get('clients_count') is None else None
+    client_count = clients_info['clients_count'] if clients_info is not None else st.get('clients_count')
+    try:
+        client_count = int(client_count)
+    except (TypeError, ValueError):
+        return False
+    stations = clients_info.get('clients', []) if clients_info is not None else []
+    all_idle_timeout = False
+    if client_count > 0 and stations and len(stations) == client_count:
+        idle_ms = [s.get('inactive_time_ms') for s in stations if isinstance(s, dict)]
+        all_idle_timeout = all(isinstance(v, (int, float)) and v >= minutes * 60000 for v in idle_ms)
+
+    with _hotspot_idle_lock:
+        if client_count == 0:
+            if _hotspot_idle_rt.get('zero_since') is None:
+                _hotspot_idle_rt['zero_since'] = now_mono
+        else:
+            _hotspot_idle_rt['zero_since'] = None
+        zero_for = (now_mono - float(_hotspot_idle_rt['zero_since'])) if _hotspot_idle_rt.get('zero_since') is not None else 0.0
+
+    # Zero-client grace after 300s, or all associated stations idle beyond timeout.
+    if not (client_count == 0 or all_idle_timeout):
+        return False
+    ctl = _find_bin(HOTSPOT_CTL)
+    if not ctl:
+        return False
+    rc, _, _ = _run_cmd([ctl, 'stop'], timeout=CMD_TIMEOUT_SEC)
+    if rc != 0:
+        return False
+    with _hotspot_idle_lock:
+        _hotspot_idle_rt.update(active_since=None, zero_since=None, last_stop=time.time())
+    return True
+
+
+def _hotspot_idle_loop() -> None:
+    while True:
+        try:
+            _hotspot_idle_tick()
+            _accel_reconcile()
+        except Exception:
+            # Never let a background power-saving tick kill the daemon or log secrets.
+            pass
+        _hotspot_idle_wake.wait(30.0)
+        _hotspot_idle_wake.clear()
+
+
 # ------------------------------------------------------------------------ SMS
 
 def _open_dmail_db_ro() -> sqlite3.Connection:
@@ -2304,6 +2519,90 @@ def parse_cell_lock_status(text: str) -> list[str]:
     return cells
 
 
+BAND_LOCKS_FILE = Path(os.environ.get("BIXI_BAND_LOCKS_STATE", "/var/lib/bixi-owrt/band-locks.json"))
+BAND_CAPS_CACHE_SEC = 300.0
+
+
+def _band_csv_from_list(raw: Any) -> str | None:
+    if isinstance(raw, str):
+        if raw.strip().lower() in ("", "none", "auto", "default"):
+            return ""
+        parts = re.findall(r"\d+", raw)
+        try:
+            nums = [int(x) for x in parts]
+        except ValueError:
+            return None
+    elif isinstance(raw, list):
+        nums = []
+        for item in raw:
+            if isinstance(item, bool) or not isinstance(item, int):
+                return None
+            nums.append(item)
+    else:
+        return None
+    if any(n < 1 or n > 1024 for n in nums):
+        return None
+    return ",".join(str(n) for n in sorted(set(nums)))
+
+
+def _read_band_caps(slot: int) -> dict[str, str]:
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _band_caps_cache.get(slot)
+        if cached and (now - cached[0]) < BAND_CAPS_CACHE_SEC:
+            return dict(cached[1])
+    empty = {"lte": "", "nr": ""}
+    qmi_bin = _find_bin(QMI_MENU_BIN)
+    caps = dict(empty)
+    if qmi_bin:
+        rc, out, _ = _run_cmd([qmi_bin, "band-caps", "--sim", str(slot + 1), "--json"], timeout=QMI_TIMEOUT_SEC)
+        if rc == 0 and out.strip():
+            obj: Any = None
+            for line in reversed(out.splitlines()):
+                s = line.strip()
+                if s.startswith("{"):
+                    try:
+                        obj = json.loads(s)
+                        break
+                    except json.JSONDecodeError:
+                        continue
+            if isinstance(obj, dict) and obj.get("ok", True) is not False:
+                src = obj.get("caps") if isinstance(obj.get("caps"), dict) else obj
+                lte = _band_csv_from_list(src.get("lte"))
+                nr = _band_csv_from_list(src.get("nr"))
+                caps = {"lte": lte or "", "nr": nr or ""}
+            else:
+                # Graceful text fallback for transitional CLI builds.
+                lte_m = re.search(r"^LTE\s+Caps?\s*:\s*(.+)$", out, re.MULTILINE | re.IGNORECASE)
+                nr_m = re.search(r"^NR(?:5G)?\s+Caps?\s*:\s*(.+)$", out, re.MULTILINE | re.IGNORECASE)
+                caps = {
+                    "lte": _band_csv_from_list(lte_m.group(1)) or "" if lte_m else "",
+                    "nr": _band_csv_from_list(nr_m.group(1)) or "" if nr_m else "",
+                }
+    with _cache_lock:
+        _band_caps_cache[slot] = (now, dict(caps))
+    return caps
+
+
+def _band_lock_entries() -> dict[str, Any]:
+    raw = _read_json_file(BAND_LOCKS_FILE) or {}
+    slots = raw.get("slots")
+    return slots if isinstance(slots, dict) else {}
+
+
+def _band_lock_entry(slot: int) -> dict[str, Any]:
+    entry = _band_lock_entries().get(str(slot))
+    return entry if isinstance(entry, dict) else {}
+
+
+def _save_band_lock_entry(slot: int, patch: dict[str, Any]) -> None:
+    slots = _band_lock_entries()
+    merged = dict(slots.get(str(slot))) if isinstance(slots.get(str(slot)), dict) else {}
+    merged.update(patch)
+    slots[str(slot)] = merged
+    _write_json_file(BAND_LOCKS_FILE, {"version": 1, "slots": slots})
+
+
 def lock_get(slot: int) -> dict[str, Any]:
     qmi_bin = _find_bin(QMI_MENU_BIN)
     if not qmi_bin:
@@ -2316,20 +2615,21 @@ def lock_get(slot: int) -> dict[str, Any]:
     rc_c, out_c, _ = _run_cmd([qmi_bin, "cell-lock-status", "--sim", str(slot + 1)], timeout=QMI_TIMEOUT_SEC)
     if rc_c == 0:
         cells = parse_cell_lock_status(out_c)
+    caps = _read_band_caps(slot)
+    entry = _band_lock_entry(slot)
+    auto_apply = 1 if entry.get("auto_apply", True) else 0
     return {
         "ok": True,
         "ts": int(time.time()),
-        "auto_apply": 0,
+        "auto_apply": auto_apply,
         "mode": parsed["mode"],
         "endc": parsed["endc"],
         "lte": parsed["lte"],
         "nr": parsed["nr"],
         "cell": cells[0] if cells else "",
         "cells": cells,
-        # bixi-qmi-menu does not yet expose individual band-lock masks via CLI;
-        # leave write_caps empty so locks.js disables unsupported band buttons honestly.
-        "write_caps": {"nr": "", "lte": ""},
-        "caps": parsed["caps"],
+        "write_caps": dict(caps),
+        "caps": dict(caps),
         "volte": None,
         "vonr": None,
     }
@@ -2407,16 +2707,127 @@ def lock_set(slot: int, kind: Any, val: Any) -> dict[str, Any]:
             cmd.extend(sim_args)
         else:
             return {"ok": False, "error": f"unsupported cell lock value: {v}"}
-    elif k in ("lte", "nr", "volte", "vonr", "auto_apply"):
+    elif k in ("lte", "nr"):
+        if not isinstance(val, str):
+            return {"ok": False, "error": "band lock value must be a comma-separated band string"}
+        raw = v.strip().lower()
+        if raw in ("", "auto", "default"):
+            band_arg = "default"
+            saved_val = ""
+        elif re.fullmatch(r"[0-9]{1,4}(?:,[0-9]{1,4})*", v.strip()):
+            nums = [int(x) for x in v.strip().split(",")]
+            if any(n < 1 or n > 1024 for n in nums):
+                return {"ok": False, "error": "band number out of range"}
+            band_arg = ",".join(str(n) for n in sorted(set(nums)))
+            saved_val = band_arg
+        else:
+            return {"ok": False, "error": f"invalid band list: {v[:80]}"}
+        if k == "lte":
+            cmd = [qmi_bin, "set-bands", band_arg, "keep", "keep", *sim_args]
+        else:
+            cmd = [qmi_bin, "set-bands", "keep", band_arg, band_arg, *sim_args]
+    elif k == "auto_apply":
+        on = _parse_bool(val)
+        if on is None:
+            return {"ok": False, "error": "auto_apply must be on/off"}
+        try:
+            _save_band_lock_entry(slot, {"auto_apply": on})
+        except OSError:
+            return {"ok": False, "error": "failed to save band auto_apply setting"}
+        return {"ok": True, "kind": k, "val": "on" if on else "off", "auto_apply": 1 if on else 0}
+    elif k in ("volte", "vonr"):
         return {"ok": False, "error": f"lock kind '{k}' is not supported by bixi-qmi-menu yet"}
     else:
         return {"ok": False, "error": f"unknown lock kind: {k}"}
 
-    rc, out, err = _run_cmd(cmd, timeout=CMD_TIMEOUT_SEC)
+    timeout = 45.0 if k in ("lte", "nr") else CMD_TIMEOUT_SEC
+    rc, out, err = _run_cmd(cmd, timeout=timeout)
     if rc != 0:
         return {"ok": False, "error": _last_line(err or out, f"lock command failed (exit {rc})")}
+    if k in ("lte", "nr"):
+        try:
+            _save_band_lock_entry(slot, {k: saved_val})
+        except OSError:
+            return {"ok": False, "error": "band lock applied but saving state failed"}
+    elif k == "reset":
+        try:
+            _save_band_lock_entry(slot, {"lte": "", "nr": ""})
+        except OSError:
+            pass
     _invalidate_status_caches(slot)
     return {"ok": True, "kind": k, "val": v, "output": _last_line(out, "ok")}
+
+
+def _replay_band_locks() -> None:
+    for key, entry in _band_lock_entries().items():
+        if key not in ("0", "1") or not isinstance(entry, dict) or not entry.get("auto_apply", True):
+            continue
+        slot = int(key)
+        for kind in ("lte", "nr"):
+            val = entry.get(kind)
+            if isinstance(val, str) and val and re.fullmatch(r"[0-9]+(?:,[0-9]+)*", val):
+                lock_set(slot, kind, val)
+
+
+def plmn_scan(slot: int, rat: Any = "auto") -> dict[str, Any]:
+    if slot not in (0, 1):
+        return {"ok": False, "error": "slot must be 0 or 1"}
+    rat_s = str(rat or "auto").strip().lower()
+    if rat_s not in ("auto", "nr", "lte"):
+        return {"ok": False, "error": "rat must be auto, nr, or lte"}
+    qmi_bin = _find_bin(QMI_MENU_BIN)
+    if not qmi_bin:
+        return {"ok": False, "error": f"{QMI_MENU_BIN} not found or not executable"}
+    cmd = [qmi_bin, "plmn-scan", "--rat", rat_s, "--json", "--sim", str(slot + 1)]
+    rc, out, err = _run_cmd(cmd, timeout=65.0)
+    if rc != 0:
+        return {"ok": False, "error": _last_line(err or out, f"plmn-scan failed (exit {rc})")}
+    obj: Any = None
+    for line in reversed(out.splitlines()):
+        s = line.strip()
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+                break
+            except json.JSONDecodeError:
+                continue
+    if obj is None:
+        try:
+            obj = json.loads(out)
+        except json.JSONDecodeError:
+            obj = None
+    if isinstance(obj, list):
+        obj = {"ok": True, "items": obj}
+    if not isinstance(obj, dict) or obj.get("ok") is False or not isinstance(obj.get("items"), list):
+        detail = obj.get("error") if isinstance(obj, dict) and isinstance(obj.get("error"), str) else None
+        return {"ok": False, "error": detail or "plmn_scan_invalid_reply"}
+    items = [dict(x) for x in obj["items"] if isinstance(x, dict)][:256]
+    return {"ok": True, "slot": slot, "rat": rat_s, "count": len(items), "items": items}
+
+
+def plmn_set(slot: int, mode: Any, mcc: Any = None, mnc: Any = None) -> dict[str, Any]:
+    if slot not in (0, 1):
+        return {"ok": False, "error": "slot must be 0 or 1"}
+    mode_s = str(mode or "").strip().lower()
+    qmi_bin = _find_bin(QMI_MENU_BIN)
+    if not qmi_bin:
+        return {"ok": False, "error": f"{QMI_MENU_BIN} not found or not executable"}
+    if mode_s == "auto":
+        cmd = [qmi_bin, "plmn-select", "auto", "--sim", str(slot + 1)]
+        plmn = None
+    elif mode_s == "manual":
+        mcc_s, mnc_s = str(mcc or "").strip(), str(mnc or "").strip()
+        if not re.fullmatch(r"[0-9]{3}", mcc_s) or not re.fullmatch(r"[0-9]{2,3}", mnc_s):
+            return {"ok": False, "error": "mcc must be 3 digits and mnc 2-3 digits"}
+        cmd = [qmi_bin, "plmn-select", "manual", mcc_s, mnc_s, "--sim", str(slot + 1)]
+        plmn = mcc_s + mnc_s
+    else:
+        return {"ok": False, "error": "mode must be auto or manual"}
+    rc, out, err = _run_cmd(cmd, timeout=45.0)
+    if rc != 0:
+        return {"ok": False, "error": _last_line(err or out, f"plmn-select failed (exit {rc})")}
+    _invalidate_status_caches(slot)
+    return {"ok": True, "mode": mode_s, "plmn": plmn, "output": _last_line(out, "ok")}
 
 
 # ------------------------------------------------------------------ SIM slots
@@ -2796,6 +3207,305 @@ def netperf_set(algorithm: Any) -> dict[str, Any]:
         except OSError:
             return {"ok": False, "error": "network_save_failed"}
         return netperf_get()
+
+
+# ---- SM8750 Oryon IRQ/RPS/XPS and safe nftables flowtable acceleration ----
+
+ACCEL_STATE_FILE = Path(os.environ.get("BIXI_ACCEL_STATE", "/var/lib/bixi-owrt/accel.json"))
+MODPROBE_BIN = os.environ.get("BIXI_MODPROBE", "/sbin/modprobe")
+ACCEL_TABLE = "bixi_accel"
+ACCEL_FLOW_DEVICES = ("rmnet_data0", "rmnet_data1", "wlan0")
+_ACCEL_BOOL_KEYS = ("enabled", "flow_offload", "irq_rps", "mihomo_bigcore")
+
+
+def _accel_saved() -> dict[str, bool]:
+    raw = _read_json_file(ACCEL_STATE_FILE) or {}
+    out = {"enabled": False, "flow_offload": False, "irq_rps": False, "mihomo_bigcore": False}
+    for key in _ACCEL_BOOL_KEYS:
+        if isinstance(raw.get(key), bool):
+            out[key] = raw[key]
+    return out
+
+
+def _meta_iface_present() -> bool:
+    if (SYS_NET_DIR / "Meta").exists():
+        return True
+    try:
+        return any(p.name.lower() == "meta" for p in SYS_NET_DIR.iterdir())
+    except OSError:
+        return False
+
+
+def _mihomo_pids() -> list[int]:
+    pids: list[int] = []
+    try:
+        entries = list(PROC_DIR.iterdir())
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        if comm == "mihomo":
+            pids.append(int(entry.name))
+    return sorted(pids)
+
+
+def _accel_flow_paused() -> tuple[bool, bool, bool]:
+    meta = _meta_iface_present()
+    mihomo = bool(_mihomo_pids())
+    return (meta or mihomo), meta, mihomo
+
+
+def _nft_accel_table_present() -> bool:
+    rc, _, _ = _nft_run(["list", "table", "inet", ACCEL_TABLE])
+    return rc == 0
+
+
+def _accel_flow_disable() -> tuple[bool, str | None]:
+    rc, out, err = _nft_run(["delete", "table", "inet", ACCEL_TABLE])
+    if rc != 0 and _nft_accel_table_present():
+        return False, _last_line(err or out, "nft delete bixi_accel failed")
+    return True, None
+
+
+def _accel_flow_enable() -> tuple[bool, str | None]:
+    # Device allowlist is strictly physical uplink/LAN interfaces; never include Meta.
+    modprobe = _find_bin(MODPROBE_BIN, ("/sbin/modprobe", "/usr/sbin/modprobe", "/bin/modprobe"))
+    if modprobe:
+        for module in ("nf_flow_table", "nf_flow_table_inet", "nft_flow_offload", "nft_ct"):
+            _run_cmd([modprobe, "-q", module], timeout=10.0)
+    ok, err = _accel_flow_disable()
+    if not ok:
+        return False, err
+    steps = [
+        ["add", "table", "inet", ACCEL_TABLE],
+        ["add", "flowtable", "inet", ACCEL_TABLE, "ft",
+         "{ hook ingress priority filter - 10; devices = { rmnet_data0, rmnet_data1, wlan0 }; }"],
+        ["add", "chain", "inet", ACCEL_TABLE, "forward",
+         "{ type filter hook forward priority filter; policy accept; }"],
+        ["add", "rule", "inet", ACCEL_TABLE, "forward", "ct state established flow offload @ft"],
+    ]
+    for args in steps:
+        rc, out, err_s = _nft_run(args)
+        if rc != 0:
+            _accel_flow_disable()
+            return False, _last_line(err_s or out, f"nft flowtable step failed (exit {rc})")
+    return True, None
+
+
+def _write_hex_affinity(path: Path, mask_hex: str) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        path.write_text(mask_hex + "\n", encoding="utf-8")
+        text = path.read_text(encoding="utf-8").strip().splitlines()[-1]
+        return int(text.replace(",", ""), 16) == int(mask_hex, 16)
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def _irq_is_parent_controller(controller: str, label: str) -> bool:
+    """Identify parent MSI/GIC controller lines rather than child device IRQs."""
+    c = controller.lower()
+    has_device = bool(re.search(r"ath12k|\bipa(?:\b|[_-]|\d)|\bgsi(?:\b|[_-]|\d)|\bmhi(?:\b|[_-]|\d)", label, re.IGNORECASE))
+    if c in ("its", "gic", "gicv2", "gicv3", "gic-its") and not has_device:
+        return True
+    # A controller-only label such as "MSI 123 Edge" without a device owner.
+    return bool(re.fullmatch(r"(?:[A-Za-z0-9_-]+\s+)?(?:MSI|MSI-X)\s*\d*\s*", label))
+
+
+def parse_sm8750_irq_targets(text: str) -> dict[str, list[int]]:
+    """Classify child ath12k (cpu4) and IPA/GSI/MHI (cpu5) IRQ numbers."""
+    ath: list[int] = []
+    modem: list[int] = []
+    for raw in (text or "").splitlines():
+        m = re.match(r"^\s*(\d+):\s+(.*)$", raw)
+        if not m:
+            continue
+        irq = int(m.group(1))
+        body = m.group(2).split()
+        idx = 0
+        while idx < len(body) and re.fullmatch(r"(?:\d+|-)", body[idx]):
+            idx += 1
+        controller = body[idx] if idx < len(body) else ""
+        label = " ".join(body[idx + 1:]) if idx < len(body) else body and " ".join(body) or ""
+        if _irq_is_parent_controller(controller, label):
+            continue
+        full = " ".join(body)
+        if re.search(r"ath12k", full, re.IGNORECASE):
+            ath.append(irq)
+        elif re.search(r"(?:\bipa(?:\b|[_-]|\d)|\bgsi(?:\b|[_-]|\d)|\bmhi(?:\b|[_-]|\d))", full, re.IGNORECASE):
+            modem.append(irq)
+    return {"ath12k": sorted(set(ath)), "ipa": sorted(set(modem))}
+
+
+def _apply_irq_rps_tuning() -> dict[str, Any]:
+    errors: list[str] = []
+    try:
+        irq_text = PROC_INTERRUPTS.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        irq_text = ""
+    targets = parse_sm8750_irq_targets(irq_text)
+    ath_ok = sum(1 for irq in targets["ath12k"] if _write_hex_affinity(PROC_IRQ_DIR / str(irq) / "smp_affinity", "10"))
+    ipa_ok = sum(1 for irq in targets["ipa"] if _write_hex_affinity(PROC_IRQ_DIR / str(irq) / "smp_affinity", "20"))
+
+    rps_devices: list[str] = []
+    try:
+        net_entries = sorted(SYS_NET_DIR.iterdir(), key=lambda p: p.name)
+    except OSError:
+        net_entries = []
+    for dev in net_entries:
+        if not (dev.name.startswith("rmnet_data") or dev.name == "wlan0"):
+            continue
+        queues = dev / "queues"
+        try:
+            rx_queues = [q for q in queues.iterdir() if re.fullmatch(r"rx-\d+", q.name)]
+        except OSError:
+            continue
+        wrote_any = False
+        for q in rx_queues:
+            p = q / "rps_cpus"
+            try:
+                p.write_text("3f\n", encoding="utf-8")
+                wrote_any = True
+            except OSError:
+                errors.append(f"{dev.name}/{q.name}/rps_cpus")
+        if wrote_any:
+            rps_devices.append(dev.name)
+
+    rps_global_ok = _sysctl_write("net/core/rps_sock_flow_entries", "32768")
+    if not rps_global_ok:
+        errors.append("rps_sock_flow_entries")
+
+    xps_queues = 0
+    wlan_queues = SYS_NET_DIR / "wlan0" / "queues"
+    try:
+        tx_queues = [q for q in wlan_queues.iterdir() if re.fullmatch(r"tx-\d+", q.name)]
+    except OSError:
+        tx_queues = []
+    # XPS only for multi-queue Wi-Fi (CPU4 mask); never touch rmnet_data* XPS.
+    if len(tx_queues) > 1:
+        for q in tx_queues:
+            try:
+                (q / "xps_cpus").write_text("10\n", encoding="utf-8")
+                xps_queues += 1
+            except OSError:
+                errors.append(f"wlan0/{q.name}/xps_cpus")
+    return {
+        "ath12k_irqs": len(targets["ath12k"]), "ath12k_applied": ath_ok,
+        "ipa_irqs": len(targets["ipa"]), "ipa_applied": ipa_ok,
+        "rps_devices": rps_devices, "xps_queues": xps_queues,
+        "errors": errors,
+    }
+
+
+def _apply_mihomo_bigcore(enabled: bool) -> dict[str, int]:
+    if not enabled:
+        return {"mihomo_pids": 0, "mihomo_affinity_applied": 0}
+    applied = 0
+    pids = _mihomo_pids()
+    for pid in pids:
+        try:
+            # SM8750 Oryon prime cores are CPU6/CPU7 (0xc0).
+            os.sched_setaffinity(pid, {6, 7})
+            applied += 1
+        except OSError:
+            continue
+    return {"mihomo_pids": len(pids), "mihomo_affinity_applied": applied}
+
+
+def accel_get() -> dict[str, Any]:
+    with _system_lock:
+        cfg = _accel_saved()
+        want_flow = cfg["enabled"] and cfg["flow_offload"]
+        paused, meta, mihomo = _accel_flow_paused()
+        present = _nft_accel_table_present()
+        flow_err = None
+        if want_flow and paused and present:
+            ok, flow_err = _accel_flow_disable()
+            present = False if ok else present
+        elif want_flow and not paused and not present:
+            ok, flow_err = _accel_flow_enable()
+            if ok:
+                present = True
+        elif not want_flow and present:
+            ok, flow_err = _accel_flow_disable()
+            if ok:
+                present = False
+        result = {
+            "ok": True, "supported": True, **cfg,
+            "flow_active": bool(present and want_flow and not paused),
+            "flow_table_present": present,
+            "flow_paused_for_mihomo": bool(want_flow and paused),
+            "mihomo_active": mihomo, "meta_present": meta,
+            "flow_devices": list(ACCEL_FLOW_DEVICES),
+            "irq_masks": {"ath12k": "0x10", "ipa": "0x20", "rps": "0x3f", "xps_wlan": "0x10"},
+        }
+        if flow_err:
+            result["flow_error"] = flow_err
+        return result
+
+
+def accel_set(enabled: Any = None, flow_offload: Any = None, irq_rps: Any = None, mihomo_bigcore: Any = None) -> dict[str, Any]:
+    updates = {"enabled": enabled, "flow_offload": flow_offload, "irq_rps": irq_rps, "mihomo_bigcore": mihomo_bigcore}
+    with _system_lock:
+        cfg = _accel_saved()
+        for key, raw in updates.items():
+            if raw is None:
+                continue
+            b = _parse_bool(raw)
+            if b is None:
+                return {"ok": False, "error": f"{key} must be boolean"}
+            cfg[key] = b
+        # Enabling flow_offload via explicit flag implies the master accelerator is on.
+        if flow_offload is not None and cfg["flow_offload"] and enabled is None:
+            cfg["enabled"] = True
+        if not cfg["enabled"] and enabled is not None and flow_offload is None:
+            # Master off disables active offload; preserve sub-toggle preference.
+            pass
+
+        want_flow = cfg["enabled"] and cfg["flow_offload"]
+        paused, _, _ = _accel_flow_paused()
+        if not want_flow or paused:
+            ok, err = _accel_flow_disable()
+            if not ok:
+                return {"ok": False, "error": "offload_apply_failed", "detail": err, "rollback": False}
+        else:
+            ok, err = _accel_flow_enable()
+            if not ok:
+                return {"ok": False, "error": "offload_apply_failed", "detail": err, "rollback": True}
+
+        irq_status = _apply_irq_rps_tuning() if cfg["irq_rps"] else None
+        mihomo_status = _apply_mihomo_bigcore(cfg["mihomo_bigcore"])
+        try:
+            _write_json_file(ACCEL_STATE_FILE, {"version": 1, **cfg})
+        except OSError:
+            return {"ok": False, "error": "offload_save_failed"}
+        result = accel_get()
+        if irq_status is not None:
+            result["irq_rps_status"] = irq_status
+        result.update(mihomo_status)
+        return result
+
+
+def _accel_reconcile() -> None:
+    with _system_lock:
+        cfg = _accel_saved()
+        if not (cfg["enabled"] and cfg["flow_offload"]):
+            if _nft_accel_table_present():
+                _accel_flow_disable()
+            return
+        paused, _, _ = _accel_flow_paused()
+        present = _nft_accel_table_present()
+        if paused and present:
+            _accel_flow_disable()
+        elif not paused and not present:
+            _accel_flow_enable()
+
 
 
 # ---- CPU frequency / core hotplug ----
@@ -3242,6 +3952,835 @@ def _replay_persisted_state() -> None:
                 _cpu_cores_write(target)
     except Exception as exc:
         print(f"bixi-owrt-bridge: CPU cores replay error: {exc}", file=sys.stderr)
+    try:
+        saved = _read_json_file(ACCEL_STATE_FILE)
+        if saved:
+            accel_set(
+                enabled=saved.get("enabled"), flow_offload=saved.get("flow_offload"),
+                irq_rps=saved.get("irq_rps"), mihomo_bigcore=saved.get("mihomo_bigcore"),
+            )
+    except Exception:
+        print("bixi-owrt-bridge: acceleration replay failed", file=sys.stderr)
+    try:
+        _replay_band_locks()
+    except Exception:
+        print("bixi-owrt-bridge: band lock replay failed", file=sys.stderr)
+
+
+# ------------------------------------------------------------------ Qualcomm QRTR eUICC / lpac
+
+LPAC_BIN = os.environ.get("BIXI_LPAC_BIN", "/usr/local/bin/bixi-lpac")
+EUICC_LOCK_FILE = Path(os.environ.get("BIXI_EUICC_LOCK", "/run/lock/bixi-euicc.lock"))
+EUICC_RUN_DIR = Path(os.environ.get("BIXI_EUICC_RUN_DIR", "/run/bixi-owrt/euicc"))
+EUICC_TRUST_DIR = Path(os.environ.get("BIXI_EUICC_TRUST_DIR", "/usr/local/share/bixi-euicc/trust"))
+_EUICC_LOCAL = threading.local()
+_EUICC_ISDR = "A0000005591010FFFFFFFF8900000100"
+_EUICC_SE_AIDS = ("A06573746B6D65FFFF4953442D522030", "A06573746B6D65FFFF4953442D522031")
+_EUICC_ESTK = "A06573746B6D65FFFFFFFFFFFF6D6774"
+_EUICC_AIDS = (_EUICC_ISDR, _EUICC_ESTK, *_EUICC_SE_AIDS)
+_EID_RE = re.compile(r"[0-9]{32}")
+_ICCID_RE = re.compile(r"[0-9]{18,22}")
+
+
+class EuiccError(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def _find_lpac() -> str | None:
+    found = _find_bin(LPAC_BIN, ("/usr/local/bin/bixi-lpac", "/usr/bin/lpac"))
+    if found:
+        return found
+    candidate = shutil.which("lpac", path=SAFE_ENV["PATH"])
+    return candidate if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+
+
+_euicc_trust_cache: list[str] = []
+
+
+def _euicc_trust_bundle() -> str | None:
+    if _euicc_trust_cache and os.path.isfile(_euicc_trust_cache[0]):
+        return _euicc_trust_cache[0]
+    names = ("gsma.pem", "china.pem", "entrust.pem")
+    repo_trust = Path(__file__).resolve().parent.parent / "euicc" / "trust"
+    dirs = (EUICC_TRUST_DIR, repo_trust)
+    chosen: list[Path] = []
+    for name in names:
+        for d in dirs:
+            p = d / name
+            if p.is_file():
+                chosen.append(p)
+                break
+    if not chosen:
+        return None
+    parts: list[str] = []
+    for sys_ca in (Path("/etc/ssl/certs/ca-certificates.crt"), Path("/etc/pki/tls/certs/ca-bundle.crt")):
+        if sys_ca.is_file():
+            try:
+                parts.append(sys_ca.read_text(encoding="utf-8", errors="ignore"))
+            except OSError:
+                pass
+            break
+    for p in chosen:
+        try:
+            parts.append(p.read_text(encoding="utf-8").strip() + "\n")
+        except OSError:
+            continue
+    EUICC_RUN_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    target = EUICC_RUN_DIR / "trust-bundle.pem"
+    tmp = EUICC_RUN_DIR / f".trust-bundle.{os.getpid()}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(parts))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+    _euicc_trust_cache[:] = [str(target)]
+    return str(target)
+
+
+@contextlib.contextmanager
+def _euicc_global_lock():
+    EUICC_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(EUICC_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise EuiccError("operation_busy")
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _process_ticks(pid: int) -> str | None:
+    try:
+        return (PROC_DIR / str(pid) / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[19]
+    except (OSError, IndexError):
+        return None
+
+
+def _validate_activation(code: Any) -> str:
+    if not isinstance(code, str):
+        raise EuiccError("activation_invalid")
+    code = code.strip()
+    parts = code.split("$")
+    if (len(parts) not in (3, 4, 5) or parts[0] != "LPA:1" or len(code) > 2048 or
+            not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?", parts[1]) or
+            any(ord(c) < 33 or ord(c) == 127 for c in code)):
+        raise EuiccError("activation_invalid")
+    return code
+
+
+def _validate_euicc_job(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise EuiccError("invalid_request")
+    slot = _parse_slot(data.get("slot"))
+    job = data.get("job")
+    if slot is None or not isinstance(job, str) or not re.fullmatch(r"[0-9a-f]{32}", job):
+        raise EuiccError("invalid_request")
+    action = data.get("action")
+    if action not in ("scan", "download", "enable", "disable", "delete", "nickname", "notifications"):
+        raise EuiccError("invalid_request")
+    transport = data.get("transport", "csim")
+    aid = data.get("aid", "")
+    if transport not in ("csim", "logical") or aid not in ("", *_EUICC_AIDS):
+        raise EuiccError("invalid_request")
+    scan_se = data.get("scan_se", False)
+    remove = data.get("remove", False)
+    if type(scan_se) is not bool or type(remove) is not bool:
+        raise EuiccError("invalid_request")
+    eid = str(data.get("eid") or "")
+    iccid = str(data.get("iccid") or "")
+    if action != "scan" and not _EID_RE.fullmatch(eid):
+        raise EuiccError("scan_required")
+    if action == "scan" and eid and not _EID_RE.fullmatch(eid):
+        raise EuiccError("invalid_request")
+    if action in ("enable", "disable", "delete", "download") and data.get("confirm") != "yes":
+        raise EuiccError("confirmation_required")
+    if action in ("enable", "disable", "delete", "nickname") and not _ICCID_RE.fullmatch(iccid):
+        raise EuiccError("invalid_request")
+    nickname = data.get("nickname", "")
+    if not isinstance(nickname, str) or len(nickname) > 64 or any(ord(c) < 32 for c in nickname):
+        raise EuiccError("invalid_request")
+    activation = _validate_activation(data.get("activation", "")) if action == "download" else ""
+    confirmation = data.get("confirmation", "") or ""
+    if not isinstance(confirmation, str) or len(confirmation) > 128 or any(ord(c) < 32 for c in confirmation):
+        raise EuiccError("invalid_request")
+    sequences = data.get("sequences")
+    if sequences is not None and (not isinstance(sequences, list) or len(sequences) > 256 or
+            any(type(n) is not int or not 0 <= n <= 0xffffffff for n in sequences)):
+        raise EuiccError("invalid_request")
+    if remove and data.get("confirm") != "yes":
+        raise EuiccError("confirmation_required")
+    return {
+        "job": job, "slot": str(slot), "action": action, "transport": transport,
+        "aid": aid, "scan_se": scan_se, "eid": eid, "iccid": iccid,
+        "nickname": nickname if action == "nickname" else "", "activation": activation,
+        "confirmation": confirmation if action == "download" else "", "confirm": data.get("confirm", ""),
+        "sequences": sequences, "remove": remove,
+    }
+
+
+def _run_lpac(args: list[str], slot_idx: int, aid: str, timeout_sec: float = 600.0,
+              progress_cb: Any = None, cancel_event: threading.Event | None = None,
+              interactive_preview: bool = False, control: dict[str, Any] | None = None) -> Any:
+    lpac_bin = _find_lpac()
+    if not lpac_bin:
+        raise EuiccError("lpac_missing")
+    env = dict(SAFE_ENV)
+    env.update({
+        "LPAC_APDU": "qmi_qrtr",
+        "LPAC_APDU_QMI_UIM_SLOT": str(slot_idx + 1),
+        "LPAC_HTTP": "curl",
+        "LPAC_CUSTOM_ISD_R_AID": aid or _EUICC_ISDR,
+        "LPAC_CUSTOM_ES10X_MSS": "120",
+    })
+    trust_bundle = _euicc_trust_bundle()
+    if trust_bundle:
+        env["LPAC_HTTP_TRUST_STORE"] = trust_bundle
+        env["CURL_CA_BUNDLE"] = trust_bundle
+    try:
+        proc = subprocess.Popen(
+            [lpac_bin, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, env=env, start_new_session=True, bufsize=0,
+        )
+    except OSError:
+        raise EuiccError("lpac_missing" if not os.path.exists(lpac_bin) else "lpac_failed")
+    if control is not None:
+        control["process"] = proc
+    if not interactive_preview:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+
+    events: queue.Queue[tuple[str, bytes | None]] = queue.Queue(maxsize=64)
+    stopped = threading.Event()
+
+    def pump(stream: Any, name: str) -> None:
+        try:
+            while not stopped.is_set():
+                line = stream.readline(16 * 1024 * 1024 + 1)
+                if not line:
+                    break
+                events.put((name, line), timeout=30)
+        except Exception:
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                events.put((name, None), timeout=30)
+
+    pumps = [threading.Thread(target=pump, args=(s, n), daemon=True)
+             for s, n in ((proc.stdout, "out"), (proc.stderr, "err"))]
+    for t in pumps:
+        t.start()
+
+    final: dict[str, Any] | None = None
+    metadata: dict[str, str] = {}
+    deadline = time.monotonic() + timeout_sec
+    ended: set[str] = set()
+    sizes = {"out": 0, "err": 0}
+
+    def stop_child() -> None:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    proc.kill()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=3)
+
+    try:
+        while len(ended) != 2:
+            if cancel_event is not None and cancel_event.is_set():
+                stop_child()
+                raise EuiccError("cancelled")
+            left = deadline - time.monotonic()
+            if left <= 0:
+                stop_child()
+                raise EuiccError("operation_timeout")
+            try:
+                name, line = events.get(timeout=min(0.5, left))
+            except queue.Empty:
+                continue
+            if line is None:
+                ended.add(name)
+                continue
+            sizes[name] += len(line)
+            if len(line) > 16 * 1024 * 1024 or sizes[name] > 128 * 1024 * 1024:
+                stop_child()
+                raise EuiccError("lpac_reply")
+            if name == "err" or not line.strip():
+                continue
+            try:
+                item = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(item, dict):
+                continue
+            kind, payload = item.get("type"), item.get("payload")
+            if not isinstance(payload, dict):
+                raise EuiccError("lpac_reply")
+            if kind == "progress":
+                raw_stage = payload.get("message")
+                stage = raw_stage if isinstance(raw_stage, str) and re.fullmatch(r"[a-z0-9_]{1,80}", raw_stage) else "working"
+                pdata = payload.get("data")
+                if stage in ("es8p_metadata_parse", "es8p_meatadata_parse") and isinstance(pdata, dict):
+                    for k in ("iccid", "serviceProviderName", "profileName", "profileClass"):
+                        if pdata.get(k) is not None:
+                            metadata[k] = str(pdata.get(k) or "")[:256]
+                if stage == "preview" and isinstance(pdata, dict) and ("profileName" in pdata or "iccid" in pdata):
+                    for k in ("iccid", "serviceProviderName", "profileName", "profileClass"):
+                        if pdata.get(k) is not None:
+                            metadata[k] = str(pdata.get(k) or "")[:256]
+                if progress_cb:
+                    progress_cb(stage, {"metadata": dict(metadata), "data": pdata if isinstance(pdata, dict) else None})
+                if stage == "preview" and interactive_preview:
+                    if getattr(_EUICC_LOCAL, "auto_confirm_preview", False):
+                        answer = True
+                    else:
+                        cond = control.get("preview_cond") if control else None
+                        preview_deadline = time.monotonic() + 180.0
+                        if cond is None:
+                            raise EuiccError("operation_failed")
+                        with cond:
+                            while True:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    stop_child()
+                                    raise EuiccError("cancelled")
+                                ans = control.get("preview_answer")
+                                if ans is not None:
+                                    answer = ans
+                                    break
+                                rem = preview_deadline - time.monotonic()
+                                if rem <= 0:
+                                    stop_child()
+                                    raise EuiccError("operation_timeout")
+                                cond.wait(min(0.5, rem))
+                            control["preview_answer"] = None
+                    with contextlib.suppress(OSError, BrokenPipeError, ValueError):
+                        proc.stdin.write(b"y" if answer else b"n")
+                        proc.stdin.flush()
+                    if progress_cb:
+                        progress_cb("preview_done", {"accepted": bool(answer)})
+                    if not answer:
+                        stop_child()
+                        raise EuiccError("cancelled")
+                    deadline = time.monotonic() + timeout_sec
+            elif kind == "lpa" and final is None:
+                final = payload
+            elif kind in ("apdu", "http"):
+                raise EuiccError("lpac_reply")
+            else:
+                raise EuiccError("lpac_reply")
+        try:
+            rc = proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            stop_child()
+            raise EuiccError("operation_timeout")
+        if rc != 0 or not final or final.get("code") != 0:
+            raise EuiccError("lpac_failed")
+        return final.get("data")
+    except Exception:
+        stop_child()
+        raise
+    finally:
+        stopped.set()
+        for t in pumps:
+            t.join(timeout=1)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            with contextlib.suppress(Exception):
+                if stream and not stream.closed:
+                    stream.close()
+        if control is not None:
+            control["process"] = None
+
+
+def _clean_euicc_info(info: Any) -> dict[str, Any]:
+    if not isinstance(info, dict) or not _EID_RE.fullmatch(str(info.get("eidValue", ""))):
+        raise EuiccError("not_euicc")
+    detail = info.get("EUICCInfo2") or {}
+    if not isinstance(detail, dict) or not isinstance(detail.get("extCardResource") or {}, dict):
+        raise EuiccError("lpac_reply")
+    if len(json.dumps(info, ensure_ascii=False)) > 256 * 1024:
+        raise EuiccError("lpac_reply")
+    return {
+        "eid": info["eidValue"],
+        "firmware": str(detail.get("euiccFirmwareVer") or "")[:128],
+        "free_bytes": (detail.get("extCardResource") or {}).get("freeNonVolatileMemory"),
+        "chip": info,
+    }
+
+
+def _clean_profiles(rows: Any) -> list[dict[str, str]]:
+    if not isinstance(rows, list) or len(rows) > 256:
+        raise EuiccError("lpac_reply")
+    out: list[dict[str, str]] = []
+    for row in rows:
+        if (not isinstance(row, dict) or not _ICCID_RE.fullmatch(str(row.get("iccid", ""))) or
+                not isinstance(row.get("profileState"), str) or
+                row["profileState"].lower() not in ("enabled", "disabled")):
+            raise EuiccError("lpac_reply")
+        out.append({k: str(row.get(k) or "")[:256] for k in
+                    ("iccid", "profileState", "profileNickname", "serviceProviderName", "profileName")})
+    return out
+
+
+def _clean_notifications(rows: Any) -> list[dict[str, Any]]:
+    if not isinstance(rows, list) or len(rows) > 1024:
+        raise EuiccError("lpac_reply")
+    return [dict(r) for r in rows if isinstance(r, dict)]
+
+
+def _euicc_perform(data: dict[str, Any], progress_cb: Any = None,
+                   cancel_event: threading.Event | None = None,
+                   control: dict[str, Any] | None = None) -> dict[str, Any]:
+    slot_idx = int(data["slot"])
+    aid = data.get("aid") or _EUICC_ISDR
+    action = data["action"]
+
+    def run_lpac(args: list[str], timeout_sec: float = 120.0, preview: bool = False) -> Any:
+        return _run_lpac(args, slot_idx, aid, timeout_sec=timeout_sec, progress_cb=progress_cb,
+                         cancel_event=cancel_event, interactive_preview=preview, control=control)
+
+    with _euicc_global_lock():
+        try:
+            info = _clean_euicc_info(run_lpac(["chip", "info"], timeout_sec=90.0))
+        except EuiccError as exc:
+            if exc.code == "lpac_failed":
+                raise EuiccError("not_euicc")
+            raise
+        if action == "scan" and data.get("scan_se"):
+            mask = 0
+            for idx, se_aid in enumerate(_EUICC_SE_AIDS):
+                try:
+                    _clean_euicc_info(_run_lpac(["chip", "info"], slot_idx, se_aid, timeout_sec=60.0,
+                                                cancel_event=cancel_event))
+                    mask |= 1 << idx
+                except EuiccError as exc:
+                    if exc.code in ("cancelled", "operation_timeout"):
+                        raise
+            info["ses"] = mask
+        expected_eid = data.get("eid") or data.get("_expected_eid") or ""
+        if expected_eid and info["eid"] != expected_eid:
+            raise EuiccError("card_changed")
+            raise EuiccError("card_changed")
+
+        before_notifications = None
+        if action == "download":
+            before_notifications = _clean_notifications(run_lpac(["notification", "list"]))
+        if action in ("enable", "disable", "delete", "nickname"):
+            rows = _clean_profiles(run_lpac(["profile", "list"]))
+            target = next((r for r in rows if r["iccid"] == data["iccid"]), None)
+            if target is None:
+                raise EuiccError("profile_missing")
+            if action == "delete" and target["profileState"].lower() == "enabled":
+                raise EuiccError("profile_enabled")
+            if action == "delete":
+                before_notifications = _clean_notifications(run_lpac(["notification", "list"]))
+            args = ["profile", action, data["iccid"]]
+            if action == "nickname":
+                args.append(data["nickname"])
+            if progress_cb:
+                progress_cb("submitted", {})
+            try:
+                run_lpac(args, timeout_sec=120.0)
+            except EuiccError as error:
+                if action != "delete" or error.code != "lpac_failed":
+                    raise
+                remaining = _clean_profiles(run_lpac(["profile", "list"]))
+                if any(row["iccid"] == data["iccid"] for row in remaining):
+                    raise
+                info["diagnostic"] = "delete_response_lost_verified_absent"
+            if progress_cb:
+                progress_cb("command_completed", {})
+        elif action == "download":
+            args = ["profile", "download", "-p", "-a", data["activation"]]
+            if data.get("confirmation"):
+                args.extend(["-c", data["confirmation"]])
+            if progress_cb:
+                progress_cb("submitted", {})
+            run_lpac(args, timeout_sec=600.0, preview=True)
+            if progress_cb:
+                progress_cb("command_completed", {})
+        elif action == "notifications":
+            notifications = _clean_notifications(run_lpac(["notification", "list"]))
+            available = {r["seqNumber"] for r in notifications if type(r.get("seqNumber")) is int}
+            sequences = data.get("sequences")
+            selected = sorted(available if sequences is None else set(sequences))
+            if not set(selected) <= available:
+                raise EuiccError("notification_missing")
+            processed = failed = 0
+            if selected and progress_cb:
+                progress_cb("submitted", {})
+            for sequence in selected:
+                try:
+                    args = ["notification", "remove", str(sequence)] if data.get("remove") else ["notification", "process", "-r", str(sequence)]
+                    run_lpac(args, timeout_sec=60.0)
+                    processed += 1
+                except EuiccError as exc:
+                    if exc.code in ("cancelled", "operation_timeout"):
+                        raise
+                    failed += 1
+            info.update(processed=processed, failed=failed)
+            if progress_cb:
+                progress_cb("command_completed", {})
+
+        if progress_cb:
+            progress_cb("reading_profiles", {})
+        info["profiles"] = _clean_profiles(run_lpac(["profile", "list"]))
+        if action in ("enable", "disable", "delete", "nickname"):
+            current = next((r for r in info["profiles"] if r["iccid"] == data["iccid"]), None)
+            if ((action == "delete" and current is not None) or
+                    (action != "delete" and current is None) or
+                    (action in ("enable", "disable") and current["profileState"].lower() !=
+                     ("enabled" if action == "enable" else "disabled")) or
+                    (action == "nickname" and current["profileNickname"] != data["nickname"])):
+                raise EuiccError("readback_failed")
+        info["notifications"] = _clean_notifications(run_lpac(["notification", "list"]))
+        if before_notifications is not None:
+            seen = {n.get("seqNumber") for n in before_notifications if isinstance(n, dict)}
+            for item in info["notifications"]:
+                sequence = item.get("seqNumber")
+                if type(sequence) is int and sequence not in seen:
+                    try:
+                        run_lpac(["notification", "process", "-r", str(sequence)], timeout_sec=60.0)
+                    except EuiccError as exc:
+                        if exc.code in ("cancelled", "operation_timeout"):
+                            raise
+                        info["warning"] = "notification_report"
+            info["notifications"] = _clean_notifications(run_lpac(["notification", "list"]))
+        info["aid"] = data.get("aid", "")
+        return info
+
+
+def _euicc_direct_base(slot: int, aid: str = "") -> dict[str, Any]:
+    return {
+        "slot": str(slot), "aid": aid, "transport": "csim", "scan_se": False,
+        "iccid": "", "nickname": "", "activation": "", "confirmation": "",
+        "sequences": None, "remove": False, "confirm": "",
+    }
+
+
+def _euicc_direct_run(data: dict[str, Any]) -> dict[str, Any]:
+    try:
+        info = _euicc_perform(data)
+        return {"ok": True, **info}
+    except EuiccError as exc:
+        return {"ok": False, "error": exc.code}
+    except Exception:
+        return {"ok": False, "error": "operation_failed"}
+
+
+def euicc_status(slot: int, eid: Any = None) -> dict[str, Any]:
+    if slot not in (0, 1):
+        return {"ok": False, "error": "slot must be 0 or 1"}
+    data = {**_euicc_direct_base(slot), "action": "scan"}
+    if eid:
+        if not _EID_RE.fullmatch(str(eid)):
+            return {"ok": False, "error": "invalid EID"}
+        data["_expected_eid"] = str(eid)
+    return _euicc_direct_run(data)
+
+
+def euicc_scan(slot: int, aid: Any = "", scan_se: Any = False, eid: Any = None) -> dict[str, Any]:
+    if slot not in (0, 1):
+        return {"ok": False, "error": "slot must be 0 or 1"}
+    if aid not in ("", *_EUICC_AIDS) or type(scan_se) is not bool:
+        return {"ok": False, "error": "invalid_request"}
+    data = {**_euicc_direct_base(slot, str(aid)), "action": "scan", "scan_se": scan_se}
+    if eid:
+        if not _EID_RE.fullmatch(str(eid)):
+            return {"ok": False, "error": "invalid EID"}
+        data["_expected_eid"] = str(eid)
+    return _euicc_direct_run(data)
+
+
+def euicc_download(slot: int, activation: Any, confirmation: Any = "", eid: Any = None) -> dict[str, Any]:
+    if slot not in (0, 1):
+        return {"ok": False, "error": "slot must be 0 or 1"}
+    if not isinstance(eid, str) or not _EID_RE.fullmatch(eid):
+        return {"ok": False, "error": "scan_required"}
+    try:
+        act = _validate_activation(activation)
+    except EuiccError as exc:
+        return {"ok": False, "error": exc.code}
+    conf = confirmation or ""
+    if not isinstance(conf, str) or len(conf) > 128 or any(ord(c) < 32 for c in conf):
+        return {"ok": False, "error": "invalid_request"}
+    data = {**_euicc_direct_base(slot), "action": "download", "activation": act,
+            "confirmation": conf, "eid": eid}
+    _EUICC_LOCAL.auto_confirm_preview = True
+    try:
+        return _euicc_direct_run(data)
+    finally:
+        _EUICC_LOCAL.auto_confirm_preview = False
+
+
+def euicc_profile(slot: int, action: Any = None, iccid: Any = "", nickname: Any = "", eid: Any = None, confirm: Any = "yes", kind: Any = None, op: Any = None) -> dict[str, Any]:
+    if slot not in (0, 1):
+        return {"ok": False, "error": "slot must be 0 or 1"}
+    if isinstance(action, dict):
+        payload = action
+        act = str(payload.get("action") or payload.get("op") or kind or op or "")
+        iccid = payload.get("iccid", iccid)
+        nickname = payload.get("nickname", nickname)
+        eid = payload.get("eid", eid)
+        confirm = payload.get("confirm", confirm)
+    else:
+        act = str(action or kind or op or "")
+    if act == "list":
+        data = {**_euicc_direct_base(slot), "action": "scan"}
+    elif act in ("enable", "disable", "delete", "nickname"):
+        if not isinstance(eid, str) or not _EID_RE.fullmatch(eid):
+            return {"ok": False, "error": "scan_required"}
+        data = {**_euicc_direct_base(slot), "action": act, "iccid": str(iccid or ""),
+                "nickname": nickname if isinstance(nickname, str) else "", "eid": eid,
+                "confirm": confirm}
+        try:
+            _validate_euicc_job({**data, "job": "0" * 32})
+        except EuiccError as exc:
+            return {"ok": False, "error": exc.code}
+    else:
+        return {"ok": False, "error": "invalid_request"}
+    return _euicc_direct_run(data)
+
+
+def euicc_notifications(slot: int, sequences: Any = None, remove: Any = False, confirm: Any = None, eid: Any = None) -> dict[str, Any]:
+    if slot not in (0, 1):
+        return {"ok": False, "error": "slot must be 0 or 1"}
+    data = {**_euicc_direct_base(slot), "action": "notifications", "sequences": sequences,
+            "remove": remove, "confirm": confirm}
+    if eid:
+        if not _EID_RE.fullmatch(str(eid)):
+            return {"ok": False, "error": "invalid EID"}
+        data["eid"] = str(eid)
+    try:
+        probe = {**data, "job": "0" * 32}
+        if data.get("eid"):
+            _validate_euicc_job(probe)
+        else:
+            if type(remove) is not bool or (sequences is not None and (not isinstance(sequences, list) or len(sequences) > 256 or any(type(n) is not int or not 0 <= n <= 0xffffffff for n in sequences))):
+                raise EuiccError("invalid_request")
+            if remove and confirm != "yes":
+                raise EuiccError("confirmation_required")
+    except EuiccError as exc:
+        return {"ok": False, "error": exc.code}
+    return _euicc_direct_run(data)
+
+
+_EUICC_JOB_KEYS = (
+    "ok", "job", "slot", "action", "state", "stage", "preview", "metadata", "write",
+    "result", "submitted", "error", "aid", "remove", "diagnostic", "warning",
+)
+_euicc_jobs_lock = threading.RLock()
+_euicc_jobs_mem: dict[str, dict[str, Any]] = {}
+_euicc_controls: dict[str, dict[str, Any]] = {}
+
+
+def _euicc_job_path(key: str) -> Path:
+    if not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{32}", key):
+        raise EuiccError("invalid_job")
+    return EUICC_RUN_DIR / f"job-{key}.json"
+
+
+def _euicc_public_job(state: dict[str, Any]) -> dict[str, Any]:
+    clean = {k: state[k] for k in _EUICC_JOB_KEYS if k in state}
+    clean["ok"] = 1
+    if "slot" in clean:
+        clean["slot"] = str(clean["slot"])
+    return json.loads(json.dumps(clean, ensure_ascii=False))
+
+
+def _euicc_write_job(state: dict[str, Any]) -> None:
+    _write_json_file(_euicc_job_path(str(state["job"])), state)
+
+
+def _euicc_update_job(key: str, **fields: Any) -> dict[str, Any]:
+    with _euicc_jobs_lock:
+        state = dict(_euicc_jobs_mem.get(key) or _read_json_file(_euicc_job_path(key)) or {"job": key})
+        state.update(fields)
+        _euicc_jobs_mem[key] = state
+        _euicc_write_job(state)
+        return _euicc_public_job(state)
+
+
+def euicc_job_status(key_or_data: Any) -> dict[str, Any]:
+    key = key_or_data.get("job") if isinstance(key_or_data, dict) else key_or_data
+    try:
+        _euicc_job_path(str(key))
+    except EuiccError as exc:
+        return {"ok": 0, "error": exc.code}
+    key = str(key)
+    with _euicc_jobs_lock:
+        state = dict(_euicc_jobs_mem.get(key) or _read_json_file(_euicc_job_path(key)) or {})
+        if not state:
+            return {"ok": 0, "error": "invalid_job"}
+        if state.get("state") == "running":
+            pid = state.get("pid")
+            ticks = state.get("ticks")
+            current_ticks = _process_ticks(pid) if isinstance(pid, int) else None
+            alive = current_ticks is not None and (not ticks or current_ticks == ticks)
+            if not alive:
+                state.update(state="failed", error="operation_interrupted", preview=False)
+                _euicc_jobs_mem[key] = state
+                with contextlib.suppress(OSError):
+                    _euicc_write_job(state)
+        return _euicc_public_job(state)
+
+
+def euicc_job_current() -> dict[str, Any]:
+    cur = _read_json_file(EUICC_RUN_DIR / "current.json")
+    if cur and isinstance(cur.get("job"), str):
+        return euicc_job_status(cur["job"])
+    return {"ok": 1, "state": "idle"}
+
+
+def euicc_job_answer(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict) or type(data.get("accept")) is not bool:
+        return {"ok": 0, "error": "invalid_request"}
+    key = str(data.get("job") or "")
+    state = euicc_job_status(key)
+    if not state.get("ok") or state.get("state") != "running" or not state.get("preview"):
+        return {"ok": 0, "error": "invalid_request" if state.get("state") == "running" else "operation_interrupted"}
+    with _euicc_jobs_lock:
+        control = _euicc_controls.get(key)
+    if not control:
+        return {"ok": 0, "error": "operation_interrupted"}
+    cond: threading.Condition = control["preview_cond"]
+    with cond:
+        control["preview_answer"] = bool(data["accept"])
+        cond.notify_all()
+    return {"ok": 1}
+
+
+def euicc_job_cancel(data: Any) -> dict[str, Any]:
+    key = str((data or {}).get("job") or "") if isinstance(data, dict) else ""
+    state = euicc_job_status(key)
+    if not state.get("ok") or state.get("state") != "running":
+        return {"ok": 0, "error": "operation_interrupted"}
+    with _euicc_jobs_lock:
+        control = _euicc_controls.get(key)
+    if control:
+        control["cancel_event"].set()
+        proc = control.get("process")
+        if proc is not None and proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.send_signal(signal.SIGINT)
+    return {"ok": 1}
+
+
+def _euicc_worker(key: str, data: dict[str, Any], control: dict[str, Any]) -> None:
+    def progress(stage: str, extra: dict[str, Any] | None = None) -> None:
+        extra = extra or {}
+        if stage == "command_completed":
+            _euicc_update_job(key, submitted=True)
+        elif stage == "preview":
+            fields: dict[str, Any] = {"stage": "preview", "preview": True}
+            if extra.get("metadata"):
+                fields["metadata"] = extra["metadata"]
+            _euicc_update_job(key, **fields)
+        elif stage == "preview_done":
+            _euicc_update_job(key, preview=False, stage="writing")
+        elif stage == "reading_profiles":
+            _euicc_update_job(key, stage=stage)
+        elif isinstance(stage, str) and re.fullmatch(r"[a-z0-9_]{1,80}", stage):
+            fields = {"stage": stage}
+            if extra.get("metadata"):
+                fields["metadata"] = extra["metadata"]
+            if isinstance(extra.get("data"), dict):
+                d = extra["data"]
+                if any(k in d for k in ("total", "written", "percent")):
+                    fields["write"] = {k: d[k] for k in ("total", "written", "percent") if k in d}
+            _euicc_update_job(key, **fields)
+
+    try:
+        result = _euicc_perform(data, progress_cb=progress, cancel_event=control["cancel_event"], control=control)
+        _euicc_update_job(key, state="done", stage="done", preview=False, result=result)
+    except EuiccError as exc:
+        with contextlib.suppress(OSError):
+            _euicc_update_job(key, state="failed", stage="failed", preview=False, error=exc.code)
+    except Exception:
+        with contextlib.suppress(OSError):
+            _euicc_update_job(key, state="failed", stage="failed", preview=False, error="operation_failed")
+    finally:
+        with _euicc_jobs_lock:
+            _euicc_controls.pop(key, None)
+            finished = [k for k, s in _euicc_jobs_mem.items() if s.get("state") != "running"]
+            for old in finished[:-32]:
+                _euicc_jobs_mem.pop(old, None)
+
+
+def _euicc_lock_free() -> bool:
+    EUICC_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(EUICC_LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    finally:
+        os.close(fd)
+
+
+def euicc_job_start(data: Any) -> dict[str, Any]:
+    try:
+        norm = _validate_euicc_job(data)
+    except EuiccError as exc:
+        return {"ok": 0, "error": exc.code}
+    if not _find_lpac():
+        return {"ok": 0, "error": "lpac_missing"}
+    key = norm["job"]
+    canonical = json.dumps(dict(sorted(norm.items())), ensure_ascii=False, separators=(",", ":"))
+    req_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    with _euicc_jobs_lock:
+        prior = _euicc_jobs_mem.get(key) or _read_json_file(_euicc_job_path(key))
+        if prior:
+            if prior.get("request_hash") and not hmac.compare_digest(str(prior["request_hash"]), req_hash):
+                return {"ok": 0, "error": "request_changed"}
+            return euicc_job_status(key)
+        if any(s.get("state") == "running" for s in _euicc_jobs_mem.values()):
+            return {"ok": 0, "error": "operation_busy"}
+        if not _euicc_lock_free():
+            return {"ok": 0, "error": "operation_busy"}
+        try:
+            EUICC_RUN_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        except OSError:
+            return {"ok": 0, "error": "operation_failed"}
+        cond = threading.Condition()
+        control = {
+            "cancel_event": threading.Event(), "preview_cond": cond,
+            "preview_answer": None, "process": None,
+        }
+        initial = {
+            "ok": 1, "job": key, "slot": norm["slot"], "action": norm["action"],
+            "state": "running", "aid": norm["aid"], "remove": norm["remove"],
+            "stage": "preparing", "preview": False, "submitted": False,
+            "pid": os.getpid(), "ticks": _process_ticks(os.getpid()), "request_hash": req_hash,
+        }
+        _euicc_jobs_mem[key] = initial
+        _euicc_controls[key] = control
+        try:
+            _euicc_write_job(initial)
+            _write_json_file(EUICC_RUN_DIR / "current.json", {"job": key})
+            jobs = sorted(EUICC_RUN_DIR.glob("job-*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in jobs[24:]:
+                if old.stem[4:] not in _euicc_controls:
+                    old.unlink(missing_ok=True)
+            threading.Thread(target=_euicc_worker, args=(key, norm, control), daemon=True).start()
+        except Exception:
+            _euicc_jobs_mem.pop(key, None)
+            _euicc_controls.pop(key, None)
+            return {"ok": 0, "error": "operation_failed"}
+        return _euicc_public_job(initial)
+
 
 
 # ------------------------------------------------------------------ Dispatch
@@ -3265,6 +4804,31 @@ def handle_request(req: Any) -> dict[str, Any]:
         return hotspot_config_get()
     if action == "hotspot_clients":
         return hotspot_clients()
+    if action == "hotspot_qr":
+        return hotspot_qr()
+    if action == "hotspot_idle_get":
+        return hotspot_idle_get()
+    if action == "accel_get":
+        return accel_get()
+    if action == "plmn_scan":
+        slot = _parse_slot(req.get("slot", 0))
+        if slot is None:
+            return {"ok": False, "error": "slot must be 0 or 1"}
+        return plmn_scan(slot, req.get("rat", "auto"))
+    if action == "euicc_status":
+        slot = _parse_slot(req.get("slot", 0))
+        if slot is None:
+            return {"ok": False, "error": "slot must be 0 or 1"}
+        return euicc_status(slot, req.get("eid"))
+    if action == "euicc_scan":
+        slot = _parse_slot(req.get("slot", 0))
+        if slot is None:
+            return {"ok": False, "error": "slot must be 0 or 1"}
+        return euicc_scan(slot, req.get("aid", ""), req.get("scan_se", False), req.get("eid"))
+    if action == "euicc_job_status":
+        return euicc_job_status(req)
+    if action == "euicc_job_current":
+        return euicc_job_current()
     if action == "ttl_get":
         return ttl_get()
     if action == "netperf_get":
@@ -3315,7 +4879,9 @@ def handle_request(req: Any) -> dict[str, Any]:
         "sms_send", "sms_delete", "hotspot_set", "hotspot_config_set", "data_set",
         "data_sim_set", "lock_set", "nfc_set", "hotspot_kick", "ttl_set",
         "netperf_set", "cpu_apply", "cpu_forget", "cpu_cores_apply",
-        "usb_role_set", "radio_set",
+        "usb_role_set", "radio_set", "accel_set", "hotspot_idle_set", "plmn_set",
+        "euicc_download", "euicc_profile", "euicc_notifications",
+        "euicc_job_start", "euicc_job_answer", "euicc_job_cancel",
     ):
         if not ALLOW_CONTROL:
             return {"ok": False, "error": "control actions are disabled"}
@@ -3374,6 +4940,42 @@ def handle_request(req: Any) -> dict[str, Any]:
             return usb_role_set(req.get("role"))
         if action == "radio_set":
             return radio_set(req.get("on"))
+        if action == "accel_set":
+            return accel_set(req.get("enabled"), req.get("flow_offload"), req.get("irq_rps"), req.get("mihomo_bigcore"))
+        if action == "hotspot_idle_set":
+            return hotspot_idle_set(req.get("minutes"))
+        if action == "plmn_set":
+            slot = _parse_slot(req.get("slot"))
+            if slot is None:
+                return {"ok": False, "error": "slot must be 0 or 1"}
+            return plmn_set(slot, req.get("mode"), req.get("mcc"), req.get("mnc"))
+        if action == "euicc_download":
+            slot = _parse_slot(req.get("slot"))
+            if slot is None:
+                return {"ok": False, "error": "slot must be 0 or 1"}
+            return euicc_download(slot, req.get("activation"), req.get("confirmation", ""), req.get("eid"))
+        if action == "euicc_profile":
+            slot = _parse_slot(req.get("slot"))
+            if slot is None:
+                return {"ok": False, "error": "slot must be 0 or 1"}
+            op = req.get("op", req.get("profile_action", req.get("kind")))
+            return euicc_profile(slot, op, req.get("iccid", ""), req.get("nickname", ""), req.get("eid"), req.get("confirm", "yes"))
+        if action == "euicc_notifications":
+            slot = _parse_slot(req.get("slot"))
+            if slot is None:
+                return {"ok": False, "error": "slot must be 0 or 1"}
+            return euicc_notifications(slot, req.get("sequences"), req.get("remove", False), req.get("confirm"), req.get("eid"))
+        if action == "euicc_job_start":
+            job_req = {k: req[k] for k in (
+                "job", "slot", "transport", "eid", "iccid", "nickname", "activation",
+                "confirmation", "confirm", "aid", "scan_se", "sequences", "remove",
+            ) if k in req}
+            job_req["action"] = req.get("op", req.get("job_action"))
+            return euicc_job_start(job_req)
+        if action == "euicc_job_answer":
+            return euicc_job_answer(req)
+        if action == "euicc_job_cancel":
+            return euicc_job_cancel(req)
 
     return {"ok": False, "error": "unsupported action"}
 
@@ -3408,6 +5010,7 @@ class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
 
 def serve(sock_path: str) -> int:
     _replay_persisted_state()
+    threading.Thread(target=_hotspot_idle_loop, daemon=True).start()
     parent = os.path.dirname(os.path.abspath(sock_path))
     os.makedirs(parent, mode=0o755, exist_ok=True)
     try:

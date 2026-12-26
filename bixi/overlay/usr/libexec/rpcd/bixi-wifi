@@ -1,5 +1,5 @@
 #!/bin/sh
-# rpcd backend for bixi Wi-Fi 7 Hotspot settings and live clients -> host bridge.
+# rpcd backend for bixi Wi-Fi 7 Hotspot settings, QR, idle sleep, and clients.
 set -u
 BRIDGE=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
 
@@ -19,6 +19,11 @@ ucode_wrap() {
         } else if (mode == "kick") {
             if (type(obj.mac) != "string") exit(2);
             print(sprintf("%J", { action: "hotspot_kick", mac: obj.mac }));
+        } else if (mode == "idle_set") {
+            let m = obj.minutes;
+            if (type(m) == "string" && match(m, /^\d{1,3}$/)) m = int(m);
+            if (type(m) != "int" || (m != 0 && (m < 5 || m > 120))) exit(2);
+            print(sprintf("%J", { action: "hotspot_idle_set", minutes: m }));
         } else exit(2);
     ' 2>/dev/null
 }
@@ -27,13 +32,25 @@ ucode_wrap() {
 
 case "${1:-}:${2:-}" in
     list:)
-        echo '{"get":{},"clients":{},"kick":{"mac":"String"},"set":{"enabled":"String","ssid":"String","password":"String","band":"String","standard":"String","security":"String","hidden":"String","country":"String","txpower":"String"}}'
+        echo '{"get":{},"clients":{},"qr":{},"idle_get":{},"kick":{"mac":"String"},"set":{"enabled":"String","ssid":"String","password":"String","band":"String","standard":"String","security":"String","hidden":"String","country":"String","txpower":"String"},"idle_set":{"minutes":"Number"}}'
         ;;
     call:get)
         exec "$BRIDGE" '{"action":"hotspot_config_get"}' 15000
         ;;
     call:clients)
         exec "$BRIDGE" '{"action":"hotspot_clients"}' 15000
+        ;;
+    call:qr)
+        exec "$BRIDGE" '{"action":"hotspot_qr"}' 15000
+        ;;
+    call:idle_get)
+        exec "$BRIDGE" '{"action":"hotspot_idle_get"}' 15000
+        ;;
+    call:idle_set)
+        input=$(cat 2>/dev/null)
+        req=$(printf '%s' "$input" | ucode_wrap idle_set) || { echo '{"ok":false,"error":"idle_invalid"}'; exit 0; }
+        "$BRIDGE" "$req" 15000 || true
+        exit 0
         ;;
     call:set)
         input=$(cat 2>/dev/null)

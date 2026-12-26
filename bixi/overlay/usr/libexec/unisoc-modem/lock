@@ -31,7 +31,18 @@ validate_apply() {
             esac ;;
         reset)
             return 0 ;;
-        lte|nr|volte|vonr|auto_apply)
+        lte|nr)
+            case "${2:-}" in
+                ""|auto|default) return 0 ;;
+            esac
+            if printf '%s' "${2:-}" | grep -Eq '^[0-9]{1,4}(,[0-9]{1,4})*$'; then
+                return 0
+            fi
+            echo "invalid band list" >&2
+            return 1 ;;
+        auto_apply)
+            case "${2:-}" in on|off|1|0|true|false) return 0 ;; *) echo "auto_apply must be on/off" >&2; return 1 ;; esac ;;
+        volte|vonr)
             echo "lock kind '$1' is not supported by bixi-qmi-menu yet" >&2
             return 1 ;;
         *)
@@ -44,7 +55,7 @@ validate_apply() {
 
 case "${1:-}" in
     get)
-        out=$("$BRIDGE_CALL" "{\"action\":\"lock_get\",\"slot\":$SLOT}" 15000 2>/dev/null) || {
+        out=$("$BRIDGE_CALL" "{\"action\":\"lock_get\",\"slot\":$SLOT}" 60000 2>/dev/null) || {
             err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
             printf '{"auto_apply":0,"error":%s}\n' "$(qs "${err:-锁定状态读取失败，请刷新}")"
             exit 0
@@ -59,7 +70,7 @@ case "${1:-}" in
         val="${3:-}"
         validate_apply "$kind" "$val" || exit 1
         req=$(printf '{"action":"lock_set","slot":%s,"kind":%s,"val":%s}' "$SLOT" "$(qs "$kind")" "$(qs "$val")")
-        out=$("$BRIDGE_CALL" "$req" 25000 2>/dev/null) || {
+        out=$("$BRIDGE_CALL" "$req" 60000 2>/dev/null) || {
             err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
             echo "${err:-lock_set failed}" >&2
             exit 1
