@@ -198,6 +198,7 @@ chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/lock"
 chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
+    "$MACHINE_DIR/usr/share/rpcd/ucode/bixi_system.uc" \
     "$MACHINE_DIR/etc/config/unisoc_modem"
 
 # Restore preserved user configs and state on in-place upgrade.

@@ -173,6 +173,8 @@ function build_mu300_payloads(slot, snap) {
 
     let reg_code = serving.registration_code;
     let stat = (reg_code == 1 && serving.roaming === true) ? 5 : (reg_code ?? 4);
+    if (stat == 4 && (nr || lte || snap.dmail?.attached === true))
+        stat = (serving.roaming === true) ? 5 : 1;
     let act = null;
     if (nr && lte) act = 13;
     else if (nr || serving.technology == '5G') act = 11;

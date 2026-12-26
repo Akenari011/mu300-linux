@@ -160,7 +160,12 @@ function clients(dev,bus,leases) {
         seen[mac]=true;
         let i=s.sta_info || {}, lease=leases[mac] || {};
         let rate=(r)=>(r?.bitrate32 ?? r?.bitrate)!=null?sprintf('%g Mbit/s',(r.bitrate32 ?? r.bitrate)/10.0):null;
-        push(rows,{mac,host:lease.host,ip:lease.ip,signal:i.signal ?? null,
+        // ath12k AP mode leaves rx signal=0 when monitor ring is off, but populates TX ack_signal.
+        let sig=(i.signal!=null && i.signal<0)?i.signal
+            :(i.signal_avg!=null && i.signal_avg<0 && i.signal_avg>-95)?i.signal_avg
+            :(i.ack_signal!=null && i.ack_signal<0)?i.ack_signal
+            :(i.ack_signal_avg!=null && i.ack_signal_avg<0)?i.ack_signal_avg:null;
+        push(rows,{mac,host:lease.host,ip:lease.ip,signal:sig,
             tx:rate(i.tx_bitrate),rx:rate(i.rx_bitrate),
             conn:i.connected_time!=null?sprintf('%d min',int(i.connected_time/60)):null});
     }
