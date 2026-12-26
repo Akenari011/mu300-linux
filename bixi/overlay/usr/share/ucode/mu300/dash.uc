@@ -308,13 +308,19 @@ export function info(slot) {
     }
     if(exists('/run/mu300/sim-active-unknown'))active_slot='';
     let traffic_slot=slot in ['0','1']?slot:active_slot in ['0','1']?active_slot:data_slot;
+    let bixi_wan=obj('/tmp/unisoc-modem/wan.json') || {};
     let selection=apn.status(c,obj('/run/unisoc-apn-sim'+data_slot+'.json') || {}), selected_apn=null;
     if(selection.ok && (slot==null || ''+selection.data_sim==slot) && selection.source in ['sim','auto','network','default'] &&
        type(selection.apn)=='string' && length(selection.apn)<=100 && !match(selection.apn,/[^A-Za-z0-9.-]/))
         selected_apn=selection.apn || '(SIM default)';
+    if(!selected_apn && type(bixi_wan.apn)=='string' && length(bixi_wan.apn)>0)
+        selected_apn=text(bixi_wan.apn);
     let dns=[];
     for(let w in [wan,wan6])for(let ip in w['dns-server'] || [])if(index(dns,ip)<0)push(dns,ip);
+    if(!length(dns) && type(bixi_wan.dns)=='array')
+        for(let ip in bixi_wan.dns)if(type(ip)=='string' && ip!='' && index(dns,ip)<0)push(dns,ip);
     if(!length(dns))dns=resolv_dns();
+    let wan_uptime=wan.uptime ?? ((num(bixi_wan.since)>0 && now>=num(bixi_wan.since))?(now-num(bixi_wan.since)):null);
     let atd=false;
     for(let p in ['/run/mu300-at','/run/mu300-at4']) {
         let pid=rd(p+'/owner/pid');
@@ -332,7 +338,7 @@ export function info(slot) {
         cpu:{n:length(filter(split(rd('/proc/cpuinfo'),'\n'),line=>!!match(line,/^processor[ \t]*:/))),total,idle:(num(cpu[4]) || 0)+(num(cpu[5]) || 0),freqs},
         mem:{total_kb:mem.MemTotal ?? null,avail_kb:mem.MemAvailable ?? null},storage,temps,power:power(),
         net:{mobile:mob_net,sipa_eth0:mob_net,rmnet_data0:net(sim0_dev),rmnet_data1:net(sim1_dev),brlan:net(lan),wlan0:net(wd),usb0:net(usb)},
-        wan:{up:wan_up,uptime:wan.uptime ?? null,proto:text(wan.proto || (bridge_alive?'qmi':null)),device:mobile,apn:selected_apn,
+        wan:{up:wan_up,uptime:wan_uptime,proto:text(wan.proto || (bridge_alive?'qmi':null)),device:mobile,apn:selected_apn,
             ip4:mob_ip4,ip6:mob_ip6,dns:text(join(', ',dns))},
         wifi:{available:wifi.available?1:0,enabled:wifi.enabled?1:0,pending:wifi.pending?1:0,section:text(wifi.section),radio:text(wifi.radio),
             error:text(wifi.error),up:wifi.up && hapd.status=='ENABLED' && exists('/sys/class/net/'+wd)?1:0,

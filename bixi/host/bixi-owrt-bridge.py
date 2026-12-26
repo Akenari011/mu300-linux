@@ -625,8 +625,11 @@ def read_dmail_info(force: bool = False) -> dict[str, Any]:
         "radio_powered": None,
         "data_enabled": None,
         "data_state": None,
+        "data_interface": None,
         "data_apn": None,
         "data_address": None,
+        "data_dns": [],
+        "data_since": None,
         "sim_states": [],
         "imei_valid": [None, None],
         "imeis": read_imeis(),
@@ -657,8 +660,15 @@ def read_dmail_info(force: bool = False) -> dict[str, Any]:
         if isinstance(de, bool):
             data["data_enabled"] = de
         data["data_state"] = _clean_str(_busctl_get_prop("org.dmail.Data1", "State"))
+        data["data_interface"] = _clean_str(_busctl_get_prop("org.dmail.Data1", "Interface"))
         data["data_apn"] = _clean_str(_busctl_get_prop("org.dmail.Data1", "Apn"))
         data["data_address"] = _clean_str(_busctl_get_prop("org.dmail.Data1", "Address"))
+        dns_raw = _busctl_get_prop("org.dmail.Data1", "Dns")
+        if isinstance(dns_raw, list):
+            data["data_dns"] = [str(x).strip() for x in dns_raw if isinstance(x, str) and x.strip()]
+        since_raw = _busctl_get_prop("org.dmail.Data1", "Since")
+        if isinstance(since_raw, (int, float)) and int(since_raw) > 0:
+            data["data_since"] = int(since_raw)
 
     # Supplement PLMN/IMEI validity/per-SIM operator via dmailctl status if available.
     dmailctl = _find_bin(DMAILCTL_BIN)
@@ -1266,11 +1276,28 @@ def read_qmi_status(slot: int) -> dict[str, Any]:
 
     result["ident"] = ident
     result["imeis"] = read_imeis()
+    # Fallback for modem model/fw when DMS section was omitted by bixi-qmi-menu.
+    if not result["firmware"].get("model"):
+        rc_m, out_m, _ = _run_cmd([qmi_bin, "raw", "0x02", "0x0022"], timeout=3.0)
+        if rc_m == 0:
+            ok_m, tlvs_m = parse_qmi_raw_tlvs(out_m)
+            if ok_m and 0x01 in tlvs_m:
+                result["firmware"]["model"] = _clean_str(tlvs_m[0x01].rstrip(b"\x00").decode("ascii", errors="ignore"))
+    if not result["firmware"].get("revision") and not result["firmware"].get("sw_version"):
+        rc_r, out_r, _ = _run_cmd([qmi_bin, "raw", "0x02", "0x0023"], timeout=3.0)
+        if rc_r == 0:
+            ok_r, tlvs_r = parse_qmi_raw_tlvs(out_r)
+            if ok_r and 0x01 in tlvs_r:
+                result["firmware"]["revision"] = _clean_str(tlvs_r[0x01].rstrip(b"\x00").decode("ascii", errors="ignore"))
     result["dmail"] = {
         "available": dmail_info.get("available", False),
         "active_slot": dmail_info.get("active_slot"),
         "data_enabled": dmail_info.get("data_enabled"),
         "data_state": dmail_info.get("data_state"),
+        "data_interface": dmail_info.get("data_interface"),
+        "data_apn": dmail_info.get("data_apn"),
+        "data_dns": dmail_info.get("data_dns", []),
+        "data_since": dmail_info.get("data_since"),
         "sim_states": dmail_info.get("sim_states", []),
     }
 

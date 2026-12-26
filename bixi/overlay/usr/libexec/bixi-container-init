@@ -14,6 +14,7 @@ mkdir -p /tmp /var/run/ubus /var/lock /var/state \
 chmod 1777 /tmp
 chown ubus:ubus /var/run/ubus 2>/dev/null || true
 rm -f /var/run/ubus/ubus.sock
+ln -sf /run/bixi-hotspot/dnsmasq.leases /tmp/dhcp.leases
 
 STOP=0
 PIDS=''

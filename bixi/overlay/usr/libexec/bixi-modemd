@@ -191,11 +191,13 @@ function build_mu300_payloads(slot, snap) {
     let operator = (serving.operator || serving.plmn) ? { name: serving.operator ?? null, plmn: serving.plmn ?? null, act } : null;
     let qos = null;
     let qci = wds.five_qi ?? wds.qci ?? null;
-    if (qci != null || wds.ambr_dl_mbps != null || wds.ambr_ul_mbps != null) {
+    let dl_rate = wds.ambr_dl_mbps ?? wds.air_max_dl_mbps ?? null;
+    let ul_rate = wds.ambr_ul_mbps ?? wds.air_max_ul_mbps ?? null;
+    if (qci != null || dl_rate != null || ul_rate != null) {
         qos = {
             qci,
-            dl: wds.ambr_dl_mbps ?? null,
-            ul: wds.ambr_ul_mbps ?? null
+            dl: dl_rate,
+            ul: ul_rate
         };
     }
     let neigh = (type(cl.neighbors) == 'array' && length(cl.neighbors) > 0) ? cl.neighbors : null;
@@ -294,6 +296,16 @@ function run_collect(slot, mode, on_done) {
         if (mode == 'full') {
             write_atomic(dir + '/cell.json', built.cell);
             write_equipment(resp.imeis);
+            if (resp.dmail && (resp.dmail.active_slot == null || '' + resp.dmail.active_slot == slot)) {
+                let wds_apn = resp.wds?.apn ?? null;
+                write_atomic(MODEM_DIR + '/wan.json', {
+                    ts: built.sig.ts,
+                    apn: resp.dmail.data_apn || wds_apn || null,
+                    dns: type(resp.dmail.data_dns) == 'array' ? resp.dmail.data_dns : [],
+                    since: resp.dmail.data_since ?? null,
+                    iface: resp.dmail.data_interface ?? null
+                });
+            }
             if (slot == '0') {
                 query_bridge({ action: 'hotspot_status' }, (h_err, h_resp) => {
                     if (!h_err && h_resp && h_resp.ok) {
