@@ -121,7 +121,7 @@ for f in "${AURORA_CONFIG_APKS[@]}"; do
     cp "$f" "$PKG_STAGE/$(basename "$f")"
 done
 
-systemd-nspawn --quiet --directory="$MACHINE_DIR" --network-host /bin/sh -e -c '
+systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
     apk update
     apk add --no-cache \
         luci luci-i18n-base-zh-cn \
@@ -221,7 +221,7 @@ Requires=bixi-owrt-bridge.service
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/mkdir -p /run/bixi-owrt /run/bixi-hotspot
-ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --machine=openwrt --directory=/var/lib/machines/openwrt --network-host --capability=CAP_NET_ADMIN --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot --bind-ro=/sys/class/power_supply:/sys/class/power_supply --bind-ro=/sys/class/thermal:/sys/class/thermal --bind-ro=/sys/devices/system/cpu/cpufreq:/sys/devices/system/cpu/cpufreq /sbin/init
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --capability=CAP_NET_ADMIN,CAP_NET_RAW --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /sbin/init
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=15
