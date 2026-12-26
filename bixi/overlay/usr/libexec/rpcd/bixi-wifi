@@ -1,29 +1,51 @@
 #!/bin/sh
-# rpcd backend for bixi Wi-Fi 7 Hotspot settings page -> host bixi-owrt-bridge.
+# rpcd backend for bixi Wi-Fi 7 Hotspot settings and live clients -> host bridge.
 set -u
 BRIDGE=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+
+ucode_wrap() {
+    mode=$1
+    BIXI_RPC_MODE="$mode" /usr/bin/ucode -e '
+        import * as fs from "fs";
+        let mode = getenv("BIXI_RPC_MODE");
+        let raw = fs.stdin.read(65537) || "";
+        if (length(raw) > 65536) exit(2);
+        let obj = null;
+        try { obj = json(raw) || {}; } catch (e) {}
+        if (type(obj) != "object") exit(2);
+        delete obj.ubus_rpc_session;
+        if (mode == "set") {
+            print(sprintf("%J", { action: "hotspot_config_set", config: obj }));
+        } else if (mode == "kick") {
+            if (type(obj.mac) != "string") exit(2);
+            print(sprintf("%J", { action: "hotspot_kick", mac: obj.mac }));
+        } else exit(2);
+    ' 2>/dev/null
+}
+
+[ -x "$BRIDGE" ] || { echo '{"ok":false,"error":"bridge_unavailable"}'; exit 0; }
+
 case "${1:-}:${2:-}" in
     list:)
-        echo '{"get":{},"set":{"enabled":"String","ssid":"String","password":"String","band":"String","standard":"String","security":"String","hidden":"String","country":"String"}}'
+        echo '{"get":{},"clients":{},"kick":{"mac":"String"},"set":{"enabled":"String","ssid":"String","password":"String","band":"String","standard":"String","security":"String","hidden":"String","country":"String","txpower":"String"}}'
         ;;
     call:get)
-        [ -x "$BRIDGE" ] || { echo '{"ok":false,"error":"bridge_unavailable"}'; exit 0; }
-        exec "$BRIDGE" '{"action":"hotspot_config_get"}'
+        exec "$BRIDGE" '{"action":"hotspot_config_get"}' 15000
+        ;;
+    call:clients)
+        exec "$BRIDGE" '{"action":"hotspot_clients"}' 15000
         ;;
     call:set)
-        [ -x "$BRIDGE" ] || { echo '{"ok":false,"error":"bridge_unavailable"}'; exit 0; }
         input=$(cat 2>/dev/null)
-        req=$(/usr/bin/ucode -e '
-            let raw = stdin.read("all") || "{}";
-            let obj = {};
-            try { obj = json(raw) || {}; } catch (e) {}
-            delete obj.ubus_rpc_session;
-            print(sprintf("%J", { action: "hotspot_config_set", config: obj }));
-        ' <<EOF
-$input
-EOF
-)
-        exec "$BRIDGE" "$req"
+        req=$(printf '%s' "$input" | ucode_wrap set) || { echo '{"ok":false,"error":"invalid_request"}'; exit 0; }
+        "$BRIDGE" "$req" 30000 || true
+        exit 0
+        ;;
+    call:kick)
+        input=$(cat 2>/dev/null)
+        req=$(printf '%s' "$input" | ucode_wrap kick) || { echo '{"ok":false,"error":"invalid_mac"}'; exit 0; }
+        "$BRIDGE" "$req" 15000 || true
+        exit 0
         ;;
     *)
         echo '{"ok":false,"error":"invalid_method"}'

@@ -15,9 +15,17 @@ qs() {
 }
 
 validate_apply() {
-    [ "$1" = data ] || { echo invalid_sim >&2; return 1; }
+    case "$1" in
+        data) ;;
+        *) echo invalid_sim >&2; return 1 ;;
+    esac
     case "$2" in
         0|1) return 0 ;;
+        radio-0-0|radio-0-1) return 0 ;;
+        radio-1-0|radio-1-1)
+            [ "$(uci -q get unisoc_modem.main.sim_slots 2>/dev/null)" = 2 ] || { echo dual_sim_unavailable >&2; return 1; }
+            return 0
+            ;;
         *) echo invalid_sim >&2; return 1 ;;
     esac
 }
@@ -44,6 +52,23 @@ case "${1:-}" in
     worker) job_worker "$2" "$3" "$4" ;;
     apply)
         validate_apply "$2" "$3" || exit 1
+        case "$3" in
+            radio-[01]-[01])
+                value=${3#radio-}
+                rslot=${value%-*}
+                ron=${value##*-}
+                on_json=false
+                [ "$ron" = 1 ] && on_json=true
+                out=$("$BRIDGE_CALL" "{\"action\":\"radio_set\",\"slot\":$rslot,\"on\":$on_json}" 20000 2>/dev/null) || {
+                    err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
+                    echo "${err:-radio_set failed}" >&2
+                    exit 1
+                }
+                ubus -t 3 call mu300.modem collect "{\"slot\":\"$rslot\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+                printf '{"ok":1,"slot":%s,"radio":%s}\n' "$rslot" "$ron"
+                exit 0
+                ;;
+        esac
         slot="$3"
         out=$("$BRIDGE_CALL" "{\"action\":\"data_sim_set\",\"slot\":$slot}" 20000 2>/dev/null) || {
             err=$(printf '%s' "$out" | jsonfilter -e '@.error' 2>/dev/null)
@@ -57,7 +82,7 @@ case "${1:-}" in
         printf '{"ok":1,"slot":%s}\n' "$slot"
         ;;
     *)
-        echo "usage: $0 get | start <0|1> | status <id> | apply data <0|1>" >&2
+        echo "usage: $0 get | start <0|1|radio-0-0|radio-0-1> | status <id> | apply data <0|1|radio-*>" >&2
         exit 2
         ;;
 esac

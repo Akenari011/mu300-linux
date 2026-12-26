@@ -167,12 +167,28 @@ else
             luci luci-i18n-base-zh-cn \
             ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop \
             ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-socket \
-            rpcd-mod-ucode jsonfilter flock curl ca-bundle
+            rpcd-mod-ucode jsonfilter flock curl ca-bundle openssl-util msmtp
         apk add --allow-untrusted /root/bixi-apks/*.apk
         apk del procd-ujail procd-seccomp >/dev/null 2>&1 || true
     '
     rm -rf "$PKG_STAGE"
 fi
+
+# Both fresh installs and in-place upgrades ensure forwarding dependencies exist.
+log "Ensuring openssl-util and msmtp packages in container"
+systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
+    missing=""
+    for pkg in openssl-util msmtp; do
+        if ! apk info -e "$pkg" >/dev/null 2>&1; then
+            missing="$missing $pkg"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        apk update
+        # shellcheck disable=SC2086
+        apk add --no-cache $missing
+    fi
+'
 
 # 5. Install full luci-app-mu300 and bixi/overlay.
 log "Installing luci-app-mu300 and bixi/overlay"
@@ -187,25 +203,32 @@ chmod 0755 "$MACHINE_DIR"/etc/init.d/* "$MACHINE_DIR"/usr/libexec/rpcd/* \
 chmod 0644 "$MACHINE_DIR"/usr/share/rpcd/ucode/*.uc "$MACHINE_DIR"/usr/share/ucode/mu300/*.uc 2>/dev/null || true
 chmod 0600 "$MACHINE_DIR"/etc/config/unisoc_apn "$MACHINE_DIR"/etc/config/mu300-charge 2>/dev/null || true
 
-if [ -f "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" ]; then
-    cp -f "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb.upstream"
-    chmod 0755 "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb.upstream"
-fi
+# Always take device-usb.upstream from pristine luci-app-mu300 sources, never from
+# a previously overlaid wrapper (prevents wrapper recursion on upgrade).
+install -Dm0755 "${MU300_SRC}/root/usr/libexec/unisoc-modem/device-usb" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb.upstream"
 cp -a "${SCRIPT_DIR}/overlay/." "$MACHINE_DIR/"
 chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/bixi-modemd" \
     "$MACHINE_DIR/usr/libexec/bixi-bridge-call" \
     "$MACHINE_DIR/usr/libexec/bixi-sms" \
+    "$MACHINE_DIR/usr/libexec/bixi-usb-role" \
     "$MACHINE_DIR/etc/init.d/bixi-modemd" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/action" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/data-sim" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/lock" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/nfc" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/ttl" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/network-performance" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/cpu" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/cpu-cores" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/traffic-policy" \
     "$MACHINE_DIR/usr/libexec/rpcd/bixi-wifi"
 chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/battery-history.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/traffic-alert.uc" \
     "$MACHINE_DIR/usr/share/rpcd/ucode/bixi_system.uc" \
     "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-bixi-wifi.json" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/luci-app-bixi-wifi.json" \

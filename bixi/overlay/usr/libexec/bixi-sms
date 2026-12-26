@@ -99,7 +99,8 @@ function mirror_to_pool(messages, max_id) {
             let scts = replace('' + (m.time_iso || ''), /[\r\n]+/g, '');
             let rec = int(m.time || time());
             let body = '' + (m.text || '');
-            let content = 'dir: in\n'
+            // sms-forward scans pool msg files for exact dir: mt (mobile-terminated).
+            let content = 'dir: mt\n'
                 + 'from: ' + peer + '\n'
                 + 'received: ' + sprintf('%d', rec) + '\n'
                 + 'scts: ' + scts + '\n'
@@ -177,7 +178,8 @@ function cmd_delete(raw_id) {
 }
 
 function cmd_sync() {
-    let resp = bridge_call({ action: 'sms_sync', slot: SIM_SLOT }, 15000);
+    let cur_next = int(trim(fs.readfile(POOL_DIR + '/next_id') || '0'));
+    let resp = bridge_call({ action: 'sms_sync', slot: SIM_SLOT, after_id: cur_next }, 15000);
     if (!resp || !resp.ok) die(resp?.error || 'sms_sync failed');
     let written = mirror_to_pool(resp.messages || [], resp.max_id || 0);
     printf('synced %d new message(s), total=%d\n', written, int(resp.total || 0));

@@ -22,6 +22,16 @@ Allowlisted control actions (disabled when BIXI_ALLOW_CONTROL=0):
   - {"action": "data_set", "on": true|false}
   - {"action": "data_sim_set", "slot": 0|1}
   - {"action": "lock_set", "slot": 0|1, "kind": "<kind>", "val": "<val>"}
+  - {"action": "hotspot_kick", "mac": "aa:bb:cc:dd:ee:ff"}
+  - {"action": "ttl_set", "value": "off"|1..255}
+  - {"action": "netperf_set", "algorithm": "default|cubic|bbr"}
+  - {"action": "cpu_apply", "payload": {...}} / {"action": "cpu_forget"}
+  - {"action": "cpu_cores_apply", "payload": {...}}
+  - {"action": "usb_role_set", "role": "host|device"}
+  - {"action": "radio_set", "on": true|false}
+
+Read-only additions: hotspot_clients, ttl_get, netperf_get, cpu_get, cpu_cores_get.
+Persisted host settings are replayed from /var/lib/bixi-owrt/*.json at startup.
 
 Pure Python 3 standard library. Strict argument allowlists, no shell execution.
 """
@@ -1476,6 +1486,212 @@ def read_hotspot_status() -> dict[str, Any]:
     return data
 
 
+_MAC_RE = re.compile(r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$")
+
+
+def _hotspot_iface() -> str:
+    st_iface = None
+    try:
+        status_path = HOTSPOT_DIR / "status.json"
+        if status_path.is_file():
+            raw = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                st_iface = raw.get("iface")
+    except (OSError, json.JSONDecodeError):
+        pass
+    conf = {}
+    try:
+        conf_path = HOTSPOT_DIR / "hostapd.conf"
+        if conf_path.is_file():
+            conf = parse_hostapd_conf(conf_path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        pass
+    for cand in (st_iface, conf.get("iface")):
+        if isinstance(cand, str) and re.fullmatch(r"[a-zA-Z0-9_.:-]{1,15}", cand):
+            return cand
+    return "wlan0"
+
+
+def _parse_iw_txpower(text: str) -> int | float | None:
+    m = re.search(r"\btxpower\s+([0-9]+(?:\.[0-9]+)?)\s+dBm", text or "", re.IGNORECASE)
+    if not m:
+        return None
+    val = float(m.group(1))
+    return int(val) if val.is_integer() else val
+
+
+def _hotspot_txpower(iface: str | None = None) -> int | float | None:
+    iw_bin = _find_bin(IW_BIN, ("/sbin/iw", "/usr/bin/iw"))
+    if not iw_bin:
+        return None
+    dev = iface or _hotspot_iface()
+    rc, out, _ = _run_cmd([iw_bin, "dev", dev, "info"], timeout=3.0)
+    if rc != 0:
+        return None
+    return _parse_iw_txpower(out)
+
+
+def _parse_iw_station_dump(text: str) -> list[dict[str, Any]]:
+    stations: list[dict[str, Any]] = []
+    cur: dict[str, Any] | None = None
+    for raw_line in (text or "").splitlines():
+        line = raw_line.strip()
+        m = re.match(r"^Station\s+((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})\s*\(", line)
+        if m:
+            if cur is not None:
+                stations.append(cur)
+            cur = {
+                "mac": m.group(1).lower(),
+                "ip": None,
+                "hostname": None,
+                "host": None,
+                "signal": None,
+                "signal_dbm": None,
+                "ack_signal": None,
+                "tx_rate": None,
+                "rx_rate": None,
+                "tx_rate_mbps": None,
+                "rx_rate_mbps": None,
+                "tx_bytes": 0,
+                "rx_bytes": 0,
+                "downlink_bytes": 0,
+                "uplink_bytes": 0,
+                "downlink_mbps": None,
+                "uplink_mbps": None,
+                "connected_time": 0,
+                "uptime": 0,
+                "inactive_time_ms": None,
+            }
+            continue
+        if cur is None or ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if key == "tx bitrate":
+            mrate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*MBit/s", val)
+            v = float(mrate.group(1)) if mrate else None
+            if v is not None and v.is_integer():
+                v = int(v)
+            cur["tx_rate"] = cur["tx_rate_mbps"] = cur["downlink_mbps"] = v
+        elif key == "rx bitrate":
+            mrate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*MBit/s", val)
+            v = float(mrate.group(1)) if mrate else None
+            if v is not None and v.is_integer():
+                v = int(v)
+            cur["rx_rate"] = cur["rx_rate_mbps"] = cur["uplink_mbps"] = v
+        elif key == "signal avg":
+            sm = re.search(r"(-?\d+)", val)
+            if sm:
+                cur["signal"] = cur["signal_dbm"] = int(sm.group(1))
+        elif key == "signal" and cur.get("signal") is None:
+            sm = re.search(r"(-?\d+)", val)
+            if sm:
+                cur["signal"] = cur["signal_dbm"] = int(sm.group(1))
+        elif key in ("ack signal", "ack_signal"):
+            sm = re.search(r"(-?\d+)", val)
+            if sm:
+                cur["ack_signal"] = int(sm.group(1))
+        elif key in ("tx bytes", "rx bytes"):
+            nm = re.match(r"^(\d+)", val)
+            if nm:
+                cur[key.replace(" ", "_")] = int(nm.group(1))
+                if key == "tx bytes":
+                    cur["downlink_bytes"] = int(nm.group(1))
+                else:
+                    cur["uplink_bytes"] = int(nm.group(1))
+        elif key == "connected time":
+            tm = re.search(r"(\d+)\s*seconds?", val)
+            if tm:
+                cur["connected_time"] = cur["uptime"] = int(tm.group(1))
+        elif key == "inactive time":
+            im = re.search(r"(\d+)\s*ms", val)
+            if im:
+                cur["inactive_time_ms"] = int(im.group(1))
+    if cur is not None:
+        stations.append(cur)
+    return stations
+
+
+def hotspot_clients() -> dict[str, Any]:
+    """Return live Wi-Fi stations enriched with dnsmasq lease IP/hostname."""
+    iface = _hotspot_iface()
+    st = read_hotspot_status()
+    leases: dict[str, dict[str, Any]] = {}
+    for row in st.get("leases") or []:
+        if isinstance(row, dict) and isinstance(row.get("mac"), str):
+            leases[row["mac"].lower()] = row
+
+    stations: list[dict[str, Any]] = []
+    iw_bin = _find_bin(IW_BIN, ("/sbin/iw", "/usr/bin/iw"))
+    station_error = None
+    if iw_bin:
+        rc, out, err = _run_cmd([iw_bin, "dev", iface, "station", "dump"], timeout=4.0)
+        if rc == 0:
+            stations = _parse_iw_station_dump(out)
+        else:
+            station_error = _last_line(err or out, "iw station dump failed")
+    else:
+        station_error = "iw not found"
+
+    for item in stations:
+        lease = leases.get(item["mac"])
+        if lease:
+            item["ip"] = lease.get("ip")
+            item["hostname"] = lease.get("host")
+            item["host"] = lease.get("host")
+    return {
+        "ok": True,
+        "iface": iface,
+        "active": bool(st.get("active")),
+        "clients": stations,
+        "clients_count": len(stations),
+        "count": len(stations),
+        "ts": int(time.time()),
+        **({"warning": station_error} if station_error and stations else {}),
+    }
+
+
+def hotspot_kick(raw_mac: Any) -> dict[str, Any]:
+    if not isinstance(raw_mac, str) or not _MAC_RE.fullmatch(raw_mac.strip()):
+        return {"ok": False, "error": "invalid MAC address"}
+    mac = raw_mac.strip().lower()
+    hapd_cli = _find_bin(HOSTAPD_CLI_BIN, ("/usr/sbin/hostapd_cli", "/sbin/hostapd_cli"))
+    if not hapd_cli:
+        return {"ok": False, "error": "hostapd_cli not found"}
+    ctrl_dir = HOTSPOT_DIR / "hostapd"
+    rc, out, err = _run_cmd([hapd_cli, "-p", str(ctrl_dir), "deauthenticate", mac], timeout=5.0)
+    if rc != 0 or "FAIL" in out.upper():
+        return {"ok": False, "error": _last_line(err or out, "deauthenticate failed")}
+    return {"ok": True, "mac": mac}
+
+
+def _set_hotspot_txpower(raw_val: Any, iface: str | None = None) -> tuple[bool, int | float | str | None, str | None]:
+    """Set txpower to auto or 5..23 dBm; returns (ok, normalized_value, error)."""
+    if raw_val is None:
+        return True, None, None
+    iw_bin = _find_bin(IW_BIN, ("/sbin/iw", "/usr/bin/iw"))
+    if not iw_bin:
+        return False, None, "iw not found"
+    dev = iface or _hotspot_iface()
+    if isinstance(raw_val, str) and raw_val.strip().lower() == "auto":
+        rc, out, err = _run_cmd([iw_bin, "dev", dev, "set", "txpower", "auto"], timeout=4.0)
+        if rc != 0:
+            return False, None, _last_line(err or out, "set txpower auto failed")
+        return True, "auto", None
+    val: int | None = None
+    if isinstance(raw_val, int) and not isinstance(raw_val, bool):
+        val = raw_val
+    elif isinstance(raw_val, str) and re.fullmatch(r"\d{1,2}", raw_val.strip()):
+        val = int(raw_val.strip())
+    if val is None or val < 5 or val > 23:
+        return False, None, "发射功率必须为 auto 或 5-23 dBm"
+    rc, out, err = _run_cmd([iw_bin, "dev", dev, "set", "txpower", "fixed", str(val * 100)], timeout=4.0)
+    if rc != 0:
+        return False, None, _last_line(err or out, "set txpower failed")
+    return True, val, None
+
+
 def _capture_hotspot_config() -> dict[str, Any] | None:
     status_path = HOTSPOT_DIR / "status.json"
     conf_path = HOTSPOT_DIR / "hostapd.conf"
@@ -1587,6 +1803,8 @@ def hotspot_set(on: bool) -> dict[str, Any]:
     rc, out, err = _run_cmd(cmd, timeout=20.0)
     if rc != 0:
         return {"ok": False, "error": _last_line(err or out, f"hotspot start failed (exit {rc})")}
+    if cfg.get("txpower") is not None:
+        _set_hotspot_txpower(cfg.get("txpower"))
     return {"ok": True, "active": True, "hotspot": read_hotspot_status()}
 
 
@@ -1608,6 +1826,10 @@ def hotspot_config_get() -> dict[str, Any]:
     saved = _load_saved_hotspot_config()
     merged = {**saved, **live}
     pw = str(merged.get('password') or '')
+    clients_info = hotspot_clients() if st.get("active") and st.get("clients_count") is None else None
+    txpower = _hotspot_txpower()
+    if txpower is None and merged.get("txpower") not in (None, "auto"):
+        txpower = merged.get("txpower")
     return {
         'ok': True,
         'active': bool(st.get('active')),
@@ -1620,7 +1842,9 @@ def hotspot_config_get() -> dict[str, Any]:
         'channel': st.get('channel'),
         'freq': st.get('freq'),
         'width': st.get('width'),
-        'clients_count': st.get('clients_count'),
+        'clients_count': clients_info['clients_count'] if clients_info is not None else st.get('clients_count'),
+        'txpower': txpower,
+        'iface': st.get('iface') or _hotspot_iface(),
         'has_password': len(pw) >= 8,
     }
 
@@ -1661,6 +1885,22 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
     if country and (not re.fullmatch(r'[A-Z]{2}', country) or country == '00'):
         return {'ok': False, 'error': '国家码必须为两位大写字母（如 CN / JP / US）'}
 
+    tx_req = payload.get('txpower') if 'txpower' in payload else base.get('txpower')
+    if tx_req is not None and tx_req != '':
+        if isinstance(tx_req, str) and tx_req.strip().lower() == 'auto':
+            tx_req = 'auto'
+        else:
+            tx_int = None
+            if isinstance(tx_req, int) and not isinstance(tx_req, bool):
+                tx_int = tx_req
+            elif isinstance(tx_req, str) and re.fullmatch(r'\d{1,2}', tx_req.strip()):
+                tx_int = int(tx_req.strip())
+            if tx_int is None or tx_int < 5 or tx_int > 23:
+                return {'ok': False, 'error': '发射功率必须为 auto 或 5-23 dBm'}
+            tx_req = tx_int
+    else:
+        tx_req = None
+
     pw_raw = payload.get('password')
     if sec == 'open':
         pw = ''
@@ -1681,6 +1921,7 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
         'hidden': hidden_b,
         'country': country or base.get('country') or '',
         'password': pw,
+        'txpower': tx_req,
     }
     _save_hotspot_config(new_cfg)
 
@@ -1701,6 +1942,10 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
     rc, out, err = _run_cmd(cmd, timeout=25.0)
     if rc != 0:
         return {'ok': False, 'error': _last_line(err or out, f'hotspot start failed (exit {rc})')}
+    if tx_req is not None:
+        ok_tx, _norm_tx, err_tx = _set_hotspot_txpower(tx_req)
+        if not ok_tx:
+            return {'ok': False, 'error': err_tx or '发射功率设置失败', 'config': hotspot_config_get()}
     return {'ok': True, 'config': hotspot_config_get()}
 
 # ------------------------------------------------------------------------ SMS
@@ -1840,15 +2085,20 @@ def sms_show(slot: int, msg_id: int) -> dict[str, Any]:
         return {"ok": False, "error": f"sms db error: {exc}"}
 
 
-def sms_sync(slot: int) -> dict[str, Any]:
+def sms_sync(slot: int, after_id: int = 0) -> dict[str, Any]:
+    """Return next page of incoming SMS strictly above after_id (id-ordered)."""
     try:
-        rows, total, unread, max_id = _query_sms_rows(slot, limit=200, offset=0, incoming_only=True, asc=True)
+        all_rows, total, unread, _max_db_id = _query_sms_rows(slot, limit=None, offset=0, incoming_only=True, asc=False)
+        pending = sorted((r for r in all_rows if int(r["id"]) > int(after_id or 0)), key=lambda r: int(r["id"]))
+        rows = pending[:100]
+        cursor = int(rows[-1]["id"]) if rows else int(after_id or 0)
         return {
             "ok": True,
             "slot": slot,
             "total": total,
             "unread": unread,
-            "max_id": max_id,
+            "max_id": cursor,
+            "has_more": len(pending) > len(rows),
             "messages": rows,
         }
     except FileNotFoundError as exc:
@@ -2336,6 +2586,664 @@ def nfc_set(enabled: bool) -> dict[str, Any]:
         finally:
             sock.close()
 
+# ------------------------------------------------------------------ Host system controls (TTL / TCP CC / CPU / USB role / radio)
+
+TTL_STATE_FILE = Path(os.environ.get("BIXI_TTL_STATE", "/var/lib/bixi-owrt/ttl.json"))
+NETPERF_STATE_FILE = Path(os.environ.get("BIXI_NETPERF_STATE", "/var/lib/bixi-owrt/netperf.json"))
+CPU_STATE_FILE = Path(os.environ.get("BIXI_CPU_STATE", "/var/lib/bixi-owrt/cpu.json"))
+CPU_CORES_STATE_FILE = Path(os.environ.get("BIXI_CPU_CORES_STATE", "/var/lib/bixi-owrt/cpu-cores.json"))
+CPU_BASELINE_FILE = Path(os.environ.get("BIXI_CPU_BASELINE", "/run/bixi-owrt/cpu-baseline.json"))
+CPU_SYS_DIR = Path(os.environ.get("BIXI_SYS_CPU_DIR", "/sys/devices/system/cpu"))
+PROC_SYS_DIR = Path(os.environ.get("BIXI_PROC_SYS_DIR", "/proc/sys"))
+USB_ROLE_DIR = Path(os.environ.get("BIXI_USB_ROLE_DIR", "/sys/class/usb_role"))
+NFT_BIN = os.environ.get("BIXI_NFT_BIN", "/usr/sbin/nft")
+_system_lock = threading.RLock()
+
+
+def _write_json_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+            fh.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json_file(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+# ---- TTL (dedicated nftables table inet bixi_ttl only) ----
+
+def _nft_run(args: list[str]) -> tuple[int, str, str]:
+    nft_bin = _find_bin(NFT_BIN, ("/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"))
+    if not nft_bin:
+        return 127, "", "nft not found"
+    return _run_cmd([nft_bin, *args], timeout=10.0)
+
+
+def _apply_ttl_nft(val: int | None) -> tuple[bool, str | None]:
+    """Create/replace only inet bixi_ttl postrouting chain; never touch other tables."""
+    # Delete only our own dedicated table first so off/stale rules are fully replaced.
+    drc, dout, derr = _nft_run(["delete", "table", "inet", "bixi_ttl"])
+    if val is None:
+        if drc != 0:
+            lrc, _, _ = _nft_run(["list", "table", "inet", "bixi_ttl"])
+            if lrc == 0:
+                return False, _last_line(derr or dout, "nft delete table failed")
+        return True, None
+    rc, out, err = _nft_run(["add", "table", "inet", "bixi_ttl"])
+    if rc != 0:
+        return False, _last_line(err or out, "nft add table failed")
+    rc, out, err = _nft_run([
+        "add", "chain", "inet", "bixi_ttl", "postrouting",
+        "{ type filter hook postrouting priority -150; policy accept; }",
+    ])
+    if rc != 0:
+        _nft_run(["delete", "table", "inet", "bixi_ttl"])
+        return False, _last_line(err or out, "nft add chain failed")
+    for rule_body in (
+        f"oifname {{ rmnet_data0, rmnet_data1 }} meta nfproto ipv4 ip ttl set {val}",
+        f"oifname {{ rmnet_data0, rmnet_data1 }} meta nfproto ipv6 ip6 hoplimit set {val}",
+    ):
+        rc, out, err = _nft_run(["add", "rule", "inet", "bixi_ttl", "postrouting", rule_body])
+        if rc != 0:
+            _nft_run(["delete", "table", "inet", "bixi_ttl"])
+            return False, _last_line(err or out, "nft add rule failed")
+    return True, None
+
+
+def ttl_get() -> dict[str, Any]:
+    saved = _read_json_file(TTL_STATE_FILE) or {}
+    val = saved.get("value")
+    enabled = bool(saved.get("enabled")) and isinstance(val, int) and 1 <= val <= 255
+    return {
+        "ok": 1,
+        "enabled": 1 if enabled else 0,
+        "value": val if enabled else None,
+        "backend": "nft",
+        "mode": "egress",
+        "offload": 0,
+        "offload_hw": 0,
+        "hw_paused": 0,
+        "iface": ["rmnet_data0", "rmnet_data1"],
+    }
+
+
+def ttl_set(val: Any) -> dict[str, Any]:
+    with _system_lock:
+        if val is None:
+            return {"ok": 0, "error": "TTL 无效"}
+        if isinstance(val, str):
+            v = val.strip()
+            if v.lower() == "off":
+                ival: int | None = None
+            elif re.fullmatch(r"[1-9][0-9]{0,2}", v) and 1 <= int(v) <= 255:
+                ival = int(v)
+            else:
+                return {"ok": 0, "error": "TTL 无效"}
+        elif isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= 255:
+            ival = val
+        else:
+            return {"ok": 0, "error": "TTL 无效"}
+        ok, err = _apply_ttl_nft(ival)
+        if not ok:
+            return {"ok": 0, "error": "无法应用 TTL 设置", "detail": err}
+        try:
+            _write_json_file(TTL_STATE_FILE, {"enabled": ival is not None, "value": ival})
+        except OSError as exc:
+            return {"ok": 0, "error": "无法保存 TTL 设置", "detail": str(exc)}
+        return ttl_get()
+
+
+# ---- TCP congestion control / default qdisc ----
+
+_NETPERF_ALGS = ("default", "cubic", "bbr")
+
+
+def _sysctl_read(rel: str) -> str:
+    try:
+        return (PROC_SYS_DIR / rel).read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _sysctl_write(rel: str, value: str) -> bool:
+    p = PROC_SYS_DIR / rel
+    try:
+        p.write_text(str(value) + "\n", encoding="utf-8")
+        for _ in range(5):
+            if _sysctl_read(rel) == str(value):
+                return True
+            time.sleep(0.02)
+        return _sysctl_read(rel) == str(value)
+    except OSError:
+        return False
+
+
+def _netperf_available() -> list[str]:
+    return [x for x in _sysctl_read("net/ipv4/tcp_available_congestion_control").split() if re.fullmatch(r"[a-z][a-z0-9_]{0,31}", x)]
+
+
+def netperf_get() -> dict[str, Any]:
+    saved = _read_json_file(NETPERF_STATE_FILE) or {}
+    cur_alg = _sysctl_read("net/ipv4/tcp_congestion_control")
+    cur_qdisc = _sysctl_read("net/core/default_qdisc")
+    defaults = saved.get("defaults") if isinstance(saved.get("defaults"), dict) else None
+    base_alg = (defaults or {}).get("algorithm") or cur_alg
+    base_qdisc = (defaults or {}).get("qdisc") or cur_qdisc
+    sel = saved.get("algorithm") if saved.get("algorithm") in _NETPERF_ALGS else "default"
+    return {
+        "ok": True,
+        "supported": bool(cur_alg and cur_qdisc),
+        "available": _netperf_available(),
+        "current": cur_alg,
+        "qdisc": cur_qdisc,
+        "selection": sel,
+        "defaults": {"algorithm": base_alg, "qdisc": base_qdisc},
+    }
+
+
+def _netperf_apply_selection(selection: str, base_alg: str, base_qdisc: str) -> tuple[bool, str | None]:
+    alg = base_alg if selection == "default" else selection
+    qdisc = "fq" if selection == "bbr" else base_qdisc
+    avail = _netperf_available()
+    if alg not in avail:
+        return False, "network_unsupported"
+    old_alg = _sysctl_read("net/ipv4/tcp_congestion_control")
+    old_qdisc = _sysctl_read("net/core/default_qdisc")
+    ok_q = _sysctl_write("net/core/default_qdisc", qdisc)
+    ok_a = ok_q and _sysctl_write("net/ipv4/tcp_congestion_control", alg)
+    if not (ok_q and ok_a):
+        rb1 = _sysctl_write("net/ipv4/tcp_congestion_control", old_alg)
+        rb2 = _sysctl_write("net/core/default_qdisc", old_qdisc)
+        return False, "network_apply_failed" if (rb1 and rb2) else "network_apply_failed_rollback_incomplete"
+    return True, None
+
+
+def netperf_set(algorithm: Any) -> dict[str, Any]:
+    with _system_lock:
+        if not isinstance(algorithm, str) or algorithm not in _NETPERF_ALGS:
+            return {"ok": False, "error": "network_invalid"}
+        saved = _read_json_file(NETPERF_STATE_FILE) or {}
+        defaults = saved.get("defaults") if isinstance(saved.get("defaults"), dict) else None
+        base_alg = (defaults or {}).get("algorithm") or _sysctl_read("net/ipv4/tcp_congestion_control")
+        base_qdisc = (defaults or {}).get("qdisc") or _sysctl_read("net/core/default_qdisc")
+        ok, err = _netperf_apply_selection(algorithm, base_alg, base_qdisc)
+        if not ok:
+            return {"ok": False, "error": err or "network_apply_failed"}
+        try:
+            _write_json_file(NETPERF_STATE_FILE, {
+                "version": 1,
+                "algorithm": algorithm,
+                "defaults": {"algorithm": base_alg, "qdisc": base_qdisc},
+            })
+        except OSError:
+            return {"ok": False, "error": "network_save_failed"}
+        return netperf_get()
+
+
+# ---- CPU frequency / core hotplug ----
+
+def _read_text_file(p: Path) -> str:
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _read_int_file(p: Path) -> int | None:
+    s = _read_text_file(p)
+    return int(s) if re.fullmatch(r"[0-9]+", s) else None
+
+
+def _words_file(p: Path) -> list[str]:
+    return _read_text_file(p).split()
+
+
+def _cpu_policies() -> list[dict[str, Any]]:
+    root = CPU_SYS_DIR / "cpufreq"
+    out: list[dict[str, Any]] = []
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return out
+    for entry in entries:
+        if not re.fullmatch(r"policy[0-9]+", entry.name) or not entry.is_dir():
+            continue
+        governors = _words_file(entry / "scaling_available_governors")
+        gov = _read_text_file(entry / "scaling_governor")
+        cpus = _read_text_file(entry / "related_cpus") or _read_text_file(entry / "affected_cpus")
+        affected = _words_file(entry / "affected_cpus")
+        mn = _read_int_file(entry / "scaling_min_freq")
+        mx = _read_int_file(entry / "scaling_max_freq")
+        hmn = _read_int_file(entry / "cpuinfo_min_freq")
+        hmx = _read_int_file(entry / "cpuinfo_max_freq")
+        freqs = [int(v) for v in _words_file(entry / "scaling_available_frequencies") if re.fullmatch(r"[0-9]+", v)]
+        writable = bool(governors and affected and mn is not None and mx is not None and hmn is not None and hmx is not None and gov in governors)
+        out.append({
+            "id": entry.name,
+            "cpus": cpus,
+            "driver": _read_text_file(entry / "scaling_driver"),
+            "governors": governors,
+            "governor": gov,
+            "min": mn,
+            "max": mx,
+            "hardware_min": hmn,
+            "hardware_max": hmx,
+            "current": _read_int_file(entry / "scaling_cur_freq"),
+            "frequencies": freqs,
+            "writable": writable,
+        })
+    return out
+
+
+def _cpu_write_field(pid: str, key: str, value: Any) -> bool:
+    p = CPU_SYS_DIR / "cpufreq" / pid / key
+    sval = str(value)
+    if _read_text_file(p) == sval:
+        return True
+    try:
+        p.write_text(sval + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    for _ in range(10):
+        if _read_text_file(p) == sval:
+            return True
+        time.sleep(0.01)
+    return _read_text_file(p) == sval
+
+
+def _cpu_set_one(c: dict[str, Any]) -> bool:
+    pid = c["id"]
+    cur_max = _read_int_file(CPU_SYS_DIR / "cpufreq" / pid / "scaling_max_freq")
+    if cur_max is not None and c["min"] > cur_max:
+        ok = _cpu_write_field(pid, "scaling_max_freq", c["max"]) and _cpu_write_field(pid, "scaling_min_freq", c["min"])
+    else:
+        ok = _cpu_write_field(pid, "scaling_min_freq", c["min"]) and _cpu_write_field(pid, "scaling_max_freq", c["max"])
+    return bool(ok and _cpu_write_field(pid, "scaling_governor", c["governor"]))
+
+
+def _cpu_apply_changes(changes: list[Any]) -> tuple[bool, str | None, bool]:
+    if not isinstance(changes, list) or not changes or len(changes) > 32:
+        return False, "CPU 配置无效", True
+    current = _cpu_policies()
+    byid = {p["id"]: p for p in current if p.get("writable")}
+    seen: set[str] = set()
+    validated: list[dict[str, Any]] = []
+    for c in changes:
+        if not isinstance(c, dict):
+            return False, "CPU 配置无效", True
+        pid = c.get("id")
+        p = byid.get(pid) if isinstance(pid, str) else None
+        gov = c.get("governor")
+        mn, mx = c.get("min"), c.get("max")
+        if (
+            p is None or pid in seen or
+            (c.get("cpus") is not None and c.get("cpus") != p["cpus"]) or
+            not isinstance(mn, int) or isinstance(mn, bool) or
+            not isinstance(mx, int) or isinstance(mx, bool) or
+            mn > mx or mn < p["hardware_min"] or mx > p["hardware_max"] or
+            not isinstance(gov, str) or gov not in p["governors"] or
+            (p["frequencies"] and (mn not in p["frequencies"] or mx not in p["frequencies"]))
+        ):
+            return False, "CPU 配置无效", True
+        seen.add(pid)
+        validated.append({"id": pid, "cpus": p["cpus"], "governor": gov, "min": mn, "max": mx})
+
+    old_byid = {p["id"]: p for p in current}
+    changed_old: list[dict[str, Any]] = []
+    error = None
+    for c in validated:
+        old = old_byid[c["id"]]
+        snapshot = {"id": old["id"], "cpus": old["cpus"], "governor": old["governor"], "min": old["min"], "max": old["max"]}
+        if _cpu_set_one(c):
+            changed_old.append(snapshot)
+        else:
+            changed_old.append(snapshot)
+            error = "CPU 配置回读不一致"
+            break
+    rollback = True
+    if error:
+        for snap in reversed(changed_old):
+            if not _cpu_set_one(snap):
+                rollback = False
+        return False, error, rollback
+    return True, None, rollback
+
+
+def _cpu_saved_changes() -> list[dict[str, Any]]:
+    saved = _read_json_file(CPU_STATE_FILE) or {}
+    freq = saved.get("frequency") if isinstance(saved.get("frequency"), dict) else None
+    changes = (freq or saved).get("changes")
+    return changes if isinstance(changes, list) else []
+
+
+def _ensure_cpu_baseline() -> list[dict[str, Any]]:
+    existing = _read_json_file(CPU_BASELINE_FILE)
+    if existing and isinstance(existing.get("changes"), list):
+        return existing["changes"]
+    changes = [
+        {"id": p["id"], "cpus": p["cpus"], "governor": p["governor"], "min": p["min"], "max": p["max"]}
+        for p in _cpu_policies() if p.get("writable")
+    ]
+    try:
+        _write_json_file(CPU_BASELINE_FILE, {"version": 1, "changes": changes})
+    except OSError:
+        pass
+    return changes
+
+
+def cpu_get() -> dict[str, Any]:
+    policies = _cpu_policies()
+    saved = _cpu_saved_changes()
+    saved_byid = {c.get("id"): c for c in saved if isinstance(c, dict)}
+    # Persist flag reflects saved policy presence; policies always show live hardware state.
+    return {
+        "ok": 1,
+        "policies": policies,
+        "zones": [],
+        "persist": bool(saved and saved_byid),
+        "thermal_persist": False,
+    }
+
+
+def cpu_apply(payload: Any) -> dict[str, Any]:
+    with _system_lock:
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except json.JSONDecodeError:
+                return {"ok": 0, "error": "CPU 配置无效"}
+        if not isinstance(payload, dict):
+            return {"ok": 0, "error": "CPU 配置无效"}
+        scope = payload.get("scope", "frequency")
+        if scope != "frequency":
+            return {"ok": 0, "error": "容器桥接仅支持频率调节，不支持热区阈值修改"}
+        persist = payload.get("persist", True)
+        if not isinstance(persist, bool):
+            return {"ok": 0, "error": "CPU 配置无效"}
+        reset = payload.get("reset") is True
+        if reset:
+            changes = _ensure_cpu_baseline()
+            ok, err, _rb = _cpu_apply_changes(changes) if changes else (True, None, True)
+            if not ok:
+                return {"ok": 0, "error": err}
+            try:
+                CPU_STATE_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {**cpu_get(), "persist": False}
+        changes = payload.get("changes")
+        if not isinstance(changes, list) or not changes:
+            return {"ok": 0, "error": "CPU 配置无效"}
+        _ensure_cpu_baseline()
+        ok, err, _rb = _cpu_apply_changes(changes)
+        if not ok:
+            return {"ok": 0, "error": err}
+        if persist:
+            # Merge with existing saved entries so applying one cluster does not forget another.
+            merged = {c.get("id"): c for c in _cpu_saved_changes() if isinstance(c, dict)}
+            current_byid = {p["id"]: p for p in _cpu_policies()}
+            normalized = []
+            for c in changes:
+                p = current_byid.get(c.get("id"), {})
+                normalized.append({
+                    "id": c["id"], "cpus": c.get("cpus", p.get("cpus")),
+                    "governor": c["governor"], "min": c["min"], "max": c["max"],
+                })
+                merged[c["id"]] = normalized[-1]
+            order = [p["id"] for p in _cpu_policies()]
+            ordered = [merged[k] for k in order if k in merged] + [v for k, v in merged.items() if k not in order]
+            try:
+                _write_json_file(CPU_STATE_FILE, {"version": 2, "frequency": {"changes": ordered}})
+            except OSError:
+                return {"ok": 0, "error": "无法保存 CPU 设置"}
+        else:
+            try:
+                CPU_STATE_FILE.unlink(missing_ok=True)
+            except OSError:
+                return {"ok": 0, "error": "无法保存 CPU 设置"}
+        result = cpu_get()
+        result["persist"] = persist
+        return result
+
+
+def cpu_forget() -> dict[str, Any]:
+    with _system_lock:
+        try:
+            CPU_STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            return {"ok": 0, "persist": True, "error": "无法清除 CPU 持久化设置"}
+        return {"ok": 1, "persist": False}
+
+
+def _cpu_present_ids(root: Path) -> set[int] | None:
+    text = _read_text_file(root / "present")
+    if not text:
+        return None
+    ids: set[int] = set()
+    for part in text.split(","):
+        pair = part.strip().split("-", 1)
+        if not pair[0].isdigit():
+            continue
+        lo = int(pair[0])
+        hi = int(pair[1]) if len(pair) == 2 and pair[1].isdigit() else lo
+        ids.update(range(lo, hi + 1))
+    return ids
+
+
+def _cpu_cores_list() -> list[dict[str, Any]]:
+    present = _cpu_present_ids(CPU_SYS_DIR)
+    out: list[dict[str, Any]] = []
+    try:
+        entries = list(CPU_SYS_DIR.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        m = re.fullmatch(r"cpu([0-9]+)", entry.name)
+        if not m or not entry.is_dir():
+            continue
+        cid = int(m.group(1))
+        if present is not None and cid not in present:
+            continue
+        online_path = entry / "online"
+        val = _read_text_file(online_path)
+        valid = val in ("0", "1")
+        online = (val == "1") if valid else True
+        writable = cid != 0 and valid and os.access(online_path, os.W_OK)
+        out.append({"id": cid, "online": online, "writable": writable})
+    return sorted(out, key=lambda c: c["id"])
+
+
+def _cpu_cores_state() -> dict[str, Any]:
+    saved = CPU_CORES_STATE_FILE.is_file()
+    return {"ok": 1, "cores": _cpu_cores_list(), "persistent": saved, "boot_error": ""}
+
+
+def cpu_cores_get() -> dict[str, Any]:
+    return _cpu_cores_state()
+
+
+def _cpu_cores_write(target: list[dict[str, bool | int]]) -> tuple[bool, str | None]:
+    current = _cpu_cores_list()
+    old_byid = {c["id"]: c for c in current}
+    changed: list[dict[str, Any]] = []
+    for online in (True, False):
+        for item in target:
+            cid = int(item["id"])
+            old = old_byid.get(cid)
+            if old is None or bool(item["online"]) != online or old["online"] == online:
+                continue
+            p = CPU_SYS_DIR / f"cpu{cid}" / "online"
+            val = "1" if online else "0"
+            ok = False
+            try:
+                p.write_text(val + "\n", encoding="utf-8")
+                ok = _read_text_file(p) == val
+            except OSError:
+                ok = False
+            if not ok:
+                rb_ok = True
+                for c in changed:
+                    op = CPU_SYS_DIR / f"cpu{c['id']}" / "online"
+                    try:
+                        op.write_text(("1" if c["online"] else "0") + "\n", encoding="utf-8")
+                    except OSError:
+                        rb_ok = False
+                return False, "cpu_cores_write" + ("" if rb_ok else "_rollback_failed")
+            changed.append({"id": cid, "online": old["online"]})
+    return True, None
+
+
+def _validate_cores_target(raw: Any) -> list[dict[str, Any]]:
+    current = _cpu_cores_list()
+    if not isinstance(raw, list) or not current or len(raw) != len(current):
+        raise ValueError("cpu_cores_invalid")
+    byid = {c["id"]: c for c in current}
+    seen: set[int] = set()
+    target: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), int) or isinstance(item.get("id"), bool) or not isinstance(item.get("online"), bool):
+            raise ValueError("cpu_cores_invalid")
+        cid = item["id"]
+        found = byid.get(cid)
+        if found is None or cid in seen:
+            raise ValueError("cpu_cores_topology")
+        seen.add(cid)
+        if (cid == 0 and not item["online"]) or (not found["writable"] and item["online"] != found["online"]):
+            raise ValueError("cpu_cores_fixed")
+        target.append({"id": cid, "online": item["online"]})
+    if not any(c["online"] for c in target):
+        raise ValueError("cpu_cores_fixed")
+    return sorted(target, key=lambda c: c["id"])
+
+
+def cpu_cores_apply(payload: Any) -> dict[str, Any]:
+    with _system_lock:
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except json.JSONDecodeError:
+                return {"ok": 0, "error": "cpu_cores_invalid"}
+        if not isinstance(payload, dict):
+            return {"ok": 0, "error": "cpu_cores_invalid"}
+        persist = payload.get("persist", False)
+        if not isinstance(persist, bool):
+            return {"ok": 0, "error": "cpu_cores_invalid"}
+        if payload.get("reset") is True:
+            saved = _read_json_file(CPU_CORES_STATE_FILE) or {}
+            raw_target = saved.get("cores")
+            if not isinstance(raw_target, list):
+                raw_target = [{"id": c["id"], "online": True if c["id"] == 0 else c["online"]} for c in _cpu_cores_list()]
+            persist = False
+        else:
+            raw_target = payload.get("cores")
+        try:
+            target = _validate_cores_target(raw_target)
+        except ValueError as exc:
+            return {"ok": 0, "error": str(exc)}
+        ok, err = _cpu_cores_write(target)
+        if not ok:
+            return {"ok": 0, "error": err, "cores": _cpu_cores_list()}
+        try:
+            if persist:
+                _write_json_file(CPU_CORES_STATE_FILE, {"version": 1, "cores": target})
+            else:
+                CPU_CORES_STATE_FILE.unlink(missing_ok=True)
+        except OSError:
+            return {"ok": 0, "error": "cpu_cores_save", "cores": _cpu_cores_list()}
+        return _cpu_cores_state()
+
+
+# ---- USB role & radio ----
+
+def usb_role_set(role: Any) -> dict[str, Any]:
+    if not isinstance(role, str) or role not in ("host", "device"):
+        return {"ok": False, "error": "USB role must be host or device"}
+    with _system_lock:
+        candidates = sorted(USB_ROLE_DIR.glob("*/role"), key=lambda p: str(p))
+        role_file = next((p for p in candidates if p.is_file()), None)
+        if role_file is None:
+            return {"ok": False, "error": "no usb_role switch found"}
+        try:
+            role_file.write_text(role + "\n", encoding="utf-8")
+        except OSError as exc:
+            return {"ok": False, "error": "usb_role write failed", "detail": str(exc)}
+        for _ in range(10):
+            if _read_text_file(role_file) == role:
+                return {"ok": True, "role": role, "path": str(role_file)}
+            time.sleep(0.05)
+        actual = _read_text_file(role_file)
+        return {"ok": False, "error": "usb_role verify failed", "role": actual}
+
+
+def radio_set(on: Any) -> dict[str, Any]:
+    if not isinstance(on, bool):
+        return {"ok": False, "error": "on must be boolean"}
+    busctl = _find_bin(BUSCTL_BIN)
+    if not busctl:
+        return {"ok": False, "error": "busctl not available"}
+    arg = "true" if on else "false"
+    rc, out, err = _run_cmd(
+        [busctl, "call", DMAIL_BUS_NAME, DMAIL_BUS_PATH, "org.dmail.Modem1", "SetRadioPower", "b", arg],
+        timeout=CMD_TIMEOUT_SEC,
+    )
+    if rc != 0:
+        return {"ok": False, "error": _last_line(err or out, f"radio set failed (exit {rc})")}
+    _invalidate_status_caches()
+    return {"ok": True, "enabled": on}
+
+
+def _replay_persisted_state() -> None:
+    """Best-effort replay of persisted host settings at bridge startup."""
+    try:
+        saved = _read_json_file(TTL_STATE_FILE)
+        if saved is not None:
+            val = saved.get("value") if saved.get("enabled") else None
+            ok, err = _apply_ttl_nft(val)
+            if not ok:
+                print(f"bixi-owrt-bridge: TTL replay failed: {err}", file=sys.stderr)
+    except Exception as exc:
+        print(f"bixi-owrt-bridge: TTL replay error: {exc}", file=sys.stderr)
+    try:
+        saved = _read_json_file(NETPERF_STATE_FILE)
+        if saved and saved.get("algorithm") in _NETPERF_ALGS:
+            netperf_set(saved["algorithm"])
+    except Exception as exc:
+        print(f"bixi-owrt-bridge: network performance replay error: {exc}", file=sys.stderr)
+    try:
+        changes = _cpu_saved_changes()
+        if changes:
+            with _system_lock:
+                _cpu_apply_changes(changes)
+    except Exception as exc:
+        print(f"bixi-owrt-bridge: CPU replay error: {exc}", file=sys.stderr)
+    try:
+        saved = _read_json_file(CPU_CORES_STATE_FILE)
+        if saved and isinstance(saved.get("cores"), list):
+            target = _validate_cores_target(saved["cores"])
+            with _system_lock:
+                _cpu_cores_write(target)
+    except Exception as exc:
+        print(f"bixi-owrt-bridge: CPU cores replay error: {exc}", file=sys.stderr)
+
+
 # ------------------------------------------------------------------ Dispatch
 
 def handle_request(req: Any) -> dict[str, Any]:
@@ -2355,6 +3263,16 @@ def handle_request(req: Any) -> dict[str, Any]:
         return read_hotspot_status()
     if action == "hotspot_config_get":
         return hotspot_config_get()
+    if action == "hotspot_clients":
+        return hotspot_clients()
+    if action == "ttl_get":
+        return ttl_get()
+    if action == "netperf_get":
+        return netperf_get()
+    if action == "cpu_get":
+        return cpu_get()
+    if action == "cpu_cores_get":
+        return cpu_cores_get()
     if action == "sim_slots":
         return read_sim_slots()
     if action == "sms_list":
@@ -2379,7 +3297,11 @@ def handle_request(req: Any) -> dict[str, Any]:
         slot = _parse_slot(req.get("slot", 0))
         if slot is None:
             return {"ok": False, "error": "slot must be 0 or 1"}
-        return sms_sync(slot)
+        try:
+            after_id = max(0, int(req.get("after_id", 0) or 0))
+        except (TypeError, ValueError):
+            after_id = 0
+        return sms_sync(slot, after_id)
     if action == "lock_get":
         slot = _parse_slot(req.get("slot", 0))
         if slot is None:
@@ -2389,7 +3311,12 @@ def handle_request(req: Any) -> dict[str, Any]:
         return nfc_get()
 
     # Allowlisted control actions
-    if action in ("sms_send", "sms_delete", "hotspot_set", "hotspot_config_set", "data_set", "data_sim_set", "lock_set", "nfc_set"):
+    if action in (
+        "sms_send", "sms_delete", "hotspot_set", "hotspot_config_set", "data_set",
+        "data_sim_set", "lock_set", "nfc_set", "hotspot_kick", "ttl_set",
+        "netperf_set", "cpu_apply", "cpu_forget", "cpu_cores_apply",
+        "usb_role_set", "radio_set",
+    ):
         if not ALLOW_CONTROL:
             return {"ok": False, "error": "control actions are disabled"}
         if action == "sms_send":
@@ -2429,6 +3356,24 @@ def handle_request(req: Any) -> dict[str, Any]:
             if on is None:
                 return {"ok": False, "error": "nfc_invalid"}
             return nfc_set(on)
+        if action == "hotspot_kick":
+            return hotspot_kick(req.get("mac"))
+        if action == "ttl_set":
+            return ttl_set(req.get("value"))
+        if action == "netperf_set":
+            return netperf_set(req.get("algorithm"))
+        if action == "cpu_apply":
+            payload = req.get("payload") if "payload" in req else req.get("config")
+            return cpu_apply(payload)
+        if action == "cpu_forget":
+            return cpu_forget()
+        if action == "cpu_cores_apply":
+            payload = req.get("payload") if "payload" in req else req.get("config")
+            return cpu_cores_apply(payload)
+        if action == "usb_role_set":
+            return usb_role_set(req.get("role"))
+        if action == "radio_set":
+            return radio_set(req.get("on"))
 
     return {"ok": False, "error": "unsupported action"}
 
@@ -2462,6 +3407,7 @@ class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
 
 
 def serve(sock_path: str) -> int:
+    _replay_persisted_state()
     parent = os.path.dirname(os.path.abspath(sock_path))
     os.makedirs(parent, mode=0o755, exist_ok=True)
     try:

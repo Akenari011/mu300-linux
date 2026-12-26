@@ -1,0 +1,30 @@
+#!/bin/sh
+# Global TCP congestion control via host bixi-owrt bridge; container does not need NET_ADMIN.
+set -u
+export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/usr/bin:/sbin:/bin"
+BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+
+action=${1:-get}
+case "$action" in
+    get|boot)
+        exec "$BRIDGE_CALL" '{"action":"netperf_get"}' 15000
+        ;;
+    apply)
+        req=$(/usr/bin/ucode -e '
+            import * as fs from "fs";
+            let raw = fs.stdin.read(8193) || "";
+            let obj = null;
+            try { obj = json(raw); } catch (e) {}
+            if (type(obj) != "object" || index(["default", "cubic", "bbr"], obj.algorithm) < 0) exit(2);
+            print(sprintf("%J", { action: "netperf_set", algorithm: obj.algorithm }));
+        ' 2>/dev/null) || { echo '{"ok":false,"error":"network_invalid"}'; exit 0; }
+        exec "$BRIDGE_CALL" "$req" 15000
+        ;;
+    offload_get)
+        printf '{"ok":true,"supported":false,"enabled":false}\n'
+        ;;
+    offload_apply)
+        printf '{"ok":false,"supported":false,"enabled":false,"error":"offload_unsupported"}\n'
+        ;;
+    *) exit 2 ;;
+esac

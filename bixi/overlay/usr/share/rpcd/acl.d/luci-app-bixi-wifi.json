@@ -4,14 +4,16 @@
     "read": {
       "ubus": {
         "bixi-wifi": [
-          "get"
+          "get",
+          "clients"
         ]
       }
     },
     "write": {
       "ubus": {
         "bixi-wifi": [
-          "set"
+          "set",
+          "kick"
         ]
       }
     }

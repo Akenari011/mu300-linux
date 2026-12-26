@@ -27,6 +27,9 @@ let in_flight = { '0': false, '1': false };
 let last_update = { '0': null, '1': null };
 let last_error = { '0': null, '1': null };
 let stopping = false;
+let sms_jobs = { '0': null, '1': null };
+let sms_timer = null;
+let wan_refreshing = false;
 
 function log(msg) {
     warn('bixi-modemd: ' + msg + '\n');
@@ -131,6 +134,7 @@ function build_mu300_payloads(slot, snap) {
     let nr = null;
     if (nr_carrier || nr_cl || nr_sig) {
         let gci = nr_cl?.gci ?? serving.nr_cell_id ?? fb_cl?.cid ?? null;
+        let nr_full_cid = serving.nr_cell_id ?? gci;
         nr = {
             band: nr_carrier?.band ?? 0,
             arfcn: nr_cl?.arfcn ?? nr_carrier?.arfcn ?? fb_cl?.arfcn ?? null,
@@ -139,7 +143,7 @@ function build_mu300_payloads(slot, snap) {
             rsrq: nr_sig?.rsrq ?? nr_cl?.rsrq ?? null,
             sinr: nr_sig?.sinr ?? nr_cl?.sinr ?? null,
             bw_mhz: carrier_bw_mhz(nr_carrier) ?? (phy.rat && match(phy.rat, /NR/) ? phy.bw_mhz : null),
-            gnb: null,
+            gnb: nr_full_cid != null ? int(nr_full_cid / 16384) : null,
             cid: gci != null ? sprintf('%d', gci) : null
         };
         if (!nr.band && !nr.arfcn && nr.rsrp == null) nr = null;
@@ -149,6 +153,7 @@ function build_mu300_payloads(slot, snap) {
     if (lte_carrier || lte_cl || lte_sig) {
         let l_bw = lte_carrier?.bw_mhz != null ? sprintf('%gM', lte_carrier.bw_mhz) : (phy.rat && match(phy.rat, /LTE/) && phy.bw_mhz != null ? sprintf('%gM', phy.bw_mhz) : '');
         let l_gci = lte_cl?.gci ?? serving.lte_cell_id ?? null;
+        let lte_full_cid = serving.lte_cell_id ?? l_gci;
         lte = {
             band: lte_carrier?.band ?? 0,
             earfcn: lte_cl?.earfcn ?? lte_carrier?.arfcn ?? null,
@@ -157,7 +162,7 @@ function build_mu300_payloads(slot, snap) {
             rsrq: lte_sig?.rsrq ?? null,
             sinr: lte_sig?.sinr ?? null,
             bw: l_bw,
-            enb: null,
+            enb: lte_full_cid != null ? int(lte_full_cid / 256) : null,
             cid: l_gci,
             tac: serving.lte_tac != null ? sprintf('%x', serving.lte_tac) : '',
             ca: lte_ca ? 'DL_CA' : ''
@@ -303,7 +308,10 @@ function run_collect(slot, mode, on_done) {
                     apn: resp.dmail.data_apn || wds_apn || null,
                     dns: type(resp.dmail.data_dns) == 'array' ? resp.dmail.data_dns : [],
                     since: resp.dmail.data_since ?? null,
-                    iface: resp.dmail.data_interface ?? null
+                    iface: resp.dmail.data_interface ?? null,
+                    data_enabled: resp.dmail.data_enabled ?? null,
+                    data_state: resp.dmail.data_state ?? null,
+                    up: resp.dmail.data_enabled === true
                 });
             }
             if (slot == '0') {
@@ -399,5 +407,46 @@ uloop.timer(500, () => {
     if (sim_slots_cfg() >= 2) {
         uloop.timer(200, () => run_collect('1', 'full', null));
     }
+});
+
+// Incrementally mirror incoming dmail SMS into both mu300 pools every 15s so
+// sms-forward run picks up new messages without blocking the ubus loop.
+function sync_sms_slot(slot) {
+    let key = '' + slot;
+    if (sms_jobs[key] || stopping) return;
+    sms_jobs[key] = uloop.process('/usr/bin/ucode', ['/usr/libexec/bixi-sms', 'sync'], {
+        PATH: '/usr/sbin:/usr/bin:/sbin:/bin',
+        BIXI_OWRT_BRIDGE_SOCK: BRIDGE_SOCK,
+        MU300_SIM_SLOT: key,
+        MU300_SMS_POOL: slot == 0 ? '/etc/mu300/sms' : '/etc/mu300/sms/sim1'
+    }, () => { sms_jobs[key] = null; });
+}
+
+function refresh_wan_snapshot() {
+    if (wan_refreshing || stopping) return;
+    wan_refreshing = true;
+    query_bridge({ action: 'dmail_info' }, (err, resp) => {
+        wan_refreshing = false;
+        if (err || !resp || !resp.ok) return;
+        let path = MODEM_DIR + '/wan.json';
+        let cur = {};
+        try { cur = json(fs.readfile(path) || '{}') || {}; } catch (e) {}
+        cur.ts = time();
+        cur.data_enabled = resp.data_enabled ?? null;
+        cur.data_state = resp.data_state ?? null;
+        cur.up = resp.data_enabled === true;
+        if (resp.data_interface) cur.iface = resp.data_interface;
+        if (resp.data_apn) cur.apn = resp.data_apn;
+        if (type(resp.data_dns) == 'array') cur.dns = resp.data_dns;
+        write_atomic(path, cur);
+    });
+}
+
+sms_timer = uloop.timer(15000, function() {
+    if (stopping) return;
+    sync_sms_slot(0);
+    sync_sms_slot(1);
+    refresh_wan_snapshot();
+    if (sms_timer) sms_timer.set(15000);
 });
 uloop.run();
