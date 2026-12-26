@@ -37,8 +37,10 @@ class Stage5Base(unittest.TestCase):
         b._band_caps_cache.clear()
         b._euicc_trust_cache.clear()
         self.addCleanup(b._euicc_trust_cache.clear)
-        for name in ("_nft_run", "_run_cmd", "_find_bin", "read_hotspot_status", "hotspot_clients", "_is_external_power", "apply_owrt_guard_nft"):
+        for name in ("IW_BIN", "HOSTAPD_CLI_BIN", "_hotspot_iface", "_lpac_supports_qmi_qrtr", "_nft_run", "_run_cmd", "_find_bin", "read_hotspot_status", "hotspot_clients", "_is_external_power", "apply_owrt_guard_nft"):
             self.addCleanup(setattr, b, name, getattr(b, name))
+        b._lpac_cap_cache.clear()
+        self.addCleanup(b._lpac_cap_cache.clear)
         with b._euicc_jobs_lock:
             b._euicc_jobs_mem.clear()
             b._euicc_controls.clear()
@@ -53,6 +55,7 @@ class Round1StaticContracts(Stage5Base):
         subprocess.run(["bash", "-n", str(REPO / "bixi/install-bixi-openwrt.sh")], check=True)
         shell_files = [
             "bixi/overlay/usr/libexec/rpcd/bixi-wifi",
+            "bixi/overlay/usr/libexec/rpcd/unisoc-network-performance",
             "bixi/overlay/usr/libexec/unisoc-modem/lock",
             "bixi/overlay/usr/libexec/unisoc-modem/network-performance",
             "bixi/overlay/usr/libexec/unisoc-modem/euicc",
@@ -61,13 +64,42 @@ class Round1StaticContracts(Stage5Base):
             p = REPO / rel
             subprocess.run(["sh", "-n", str(p)], check=True)
             self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o755, rel)
+        self.assertEqual(stat.S_IMODE((REPO / "bixi/overlay/usr/libexec/bixi-modemd").stat().st_mode), 0o755)
         for rel in [
             "bixi/overlay/usr/share/rpcd/acl.d/luci-app-bixi-wifi.json",
+            "bixi/overlay/usr/share/rpcd/acl.d/unisoc-network-performance.json",
+            "bixi/overlay/www/luci-static/resources/mu300/network-performance.js",
+            "bixi/overlay/www/luci-static/resources/mu300/flow-offload.js",
             "bixi/overlay/www/luci-static/resources/view/mu300/bixi_wifi.js",
+            "bixi/overlay/www/luci-static/resources/view/mu300/home.js",
+            "bixi/overlay/www/luci-static/resources/view/mu300/euicc.js",
         ]:
             p = REPO / rel
             self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644, rel)
-        subprocess.run(["node", "--check", str(REPO / "bixi/overlay/www/luci-static/resources/view/mu300/bixi_wifi.js")], check=True)
+        # Validate rpcd list JSON & ACL alignment for unisoc-network-performance
+        rpcd_list = subprocess.run(
+            ["sh", str(REPO / "bixi/overlay/usr/libexec/rpcd/unisoc-network-performance"), "list"],
+            check=True, capture_output=True, text=True,
+        )
+        rpcd_methods = json.loads(rpcd_list.stdout)
+        for m in ("get", "apply", "get_offload", "apply_offload", "get_accel", "apply_accel"):
+            self.assertIn(m, rpcd_methods)
+        np_acl = json.loads((REPO / "bixi/overlay/usr/share/rpcd/acl.d/unisoc-network-performance.json").read_text())
+        self.assertIn("get_accel", np_acl["unisoc-network-performance"]["read"]["ubus"]["unisoc-network-performance"])
+        self.assertIn("apply_accel", np_acl["unisoc-network-performance"]["write"]["ubus"]["unisoc-network-performance"])
+        # Verify install-bixi-openwrt.sh chmod manifest covers all new overlay files
+        inst_text = (REPO / "bixi/install-bixi-openwrt.sh").read_text(encoding="utf-8")
+        for needle in (
+            "/usr/libexec/rpcd/unisoc-network-performance",
+            "/usr/share/rpcd/acl.d/unisoc-network-performance.json",
+            "/www/luci-static/resources/mu300/network-performance.js",
+            "/www/luci-static/resources/mu300/flow-offload.js",
+            "/www/luci-static/resources/view/mu300/home.js",
+            "/www/luci-static/resources/view/mu300/euicc.js",
+        ):
+            self.assertIn(needle, inst_text)
+        # Run full zero-dependency LuCI DOM & JS syntax test suite
+        subprocess.run(["node", str(REPO / "bixi/tests/test_luci_dom.js")], check=True)
         acl = json.loads((REPO / "bixi/overlay/usr/share/rpcd/acl.d/luci-app-bixi-wifi.json").read_text())
         methods = acl["luci-app-bixi-wifi"]
         self.assertIn("qr", methods["read"]["ubus"]["bixi-wifi"])
@@ -448,11 +480,15 @@ class Round5BandAndPlmn(Stage5Base):
 
 FAKE_LPAC_PY = r'''#!/usr/bin/env python3
 import json, os, sys, time
+argv = sys.argv[1:]
+if argv == ["driver", "list"]:
+    print(json.dumps({"type":"driver","payload":{"LPAC_APDU":["qmi_qrtr","stdio"],"LPAC_HTTP":["curl","stdio"]}}), flush=True)
+    sys.exit(0)
 STATE = sys.argv[0] + ".state.json"
 LOG = sys.argv[0] + ".log"
-argv = sys.argv[1:]
+aid_env = os.environ.get("LPAC_CUSTOM_ISD_R_AID", "")
 with open(LOG, "a") as f:
-    f.write(json.dumps({"argv": argv, "slot_env": os.environ.get("LPAC_APDU_QMI_UIM_SLOT"), "apdu": os.environ.get("LPAC_APDU"), "http": os.environ.get("LPAC_HTTP"), "trust": bool(os.environ.get("LPAC_HTTP_TRUST_STORE"))}) + "\n")
+    f.write(json.dumps({"argv": argv, "slot_env": os.environ.get("LPAC_APDU_QMI_UIM_SLOT"), "aid_env": aid_env, "apdu": os.environ.get("LPAC_APDU"), "http": os.environ.get("LPAC_HTTP"), "trust": bool(os.environ.get("LPAC_HTTP_TRUST_STORE"))}) + "\n")
 with open(STATE) as f:
     st = json.load(f)
 def emit(code, data=None, msg="ok"):
@@ -461,7 +497,18 @@ def progress(stage, data=None):
     print(json.dumps({"type":"progress","payload":{"message":stage,"data":data}}), flush=True)
 def save():
     with open(STATE, "w") as f: json.dump(st, f)
+if st.get("fail_stderr"):
+    sys.stderr.write(st["fail_stderr"] + "\n")
+    sys.stderr.flush()
+    emit(st.get("fail_code", -1), st.get("fail_data", ""), st.get("fail_msg", "euicc_init"))
+    sys.exit(st.get("fail_rc", 1))
 if argv == ["chip", "info"]:
+    allowed = st.get("allowed_aids")
+    if allowed is not None and aid_env not in allowed:
+        sys.stderr.write("qmi_qrtr: [ERR:AID_NOT_FOUND] open_logical_channel failed (qmi_err=0x0003, sw=6a82)\n")
+        sys.stderr.flush()
+        emit(-1, "", "euicc_init")
+        sys.exit(1)
     if st.get("slow_ms"): time.sleep(st["slow_ms"] / 1000.0)
     emit(0, {"eidValue": st["eid"], "EUICCInfo2": {"euiccFirmwareVer": "TEST-1", "extCardResource": {"freeNonVolatileMemory": 99999}}})
 elif argv == ["profile", "list"]:
@@ -1152,6 +1199,236 @@ download_verified "https://example.invalid/bixi-lpac" "{dl_dir}/bixi-lpac" "0000
         self.assertIn("--purge", uninstall_text)
         self.assertIn("/var/lib/bixi-owrt", uninstall_text)
         self.assertIn("/etc/default/bixi-openwrt", uninstall_text)
+
+
+class Round8HotfixRegressions(Stage5Base):
+    EID = "89049032000000000000000000005678"
+    ICCID = "8986009876543210123"
+
+    def test_c_mock_qrtr_protocol_suite(self):
+        out_bin = self.tmp / "test_qmi_qrtr"
+        cmd = [
+            "gcc", "-O2", "-g", "-Wall", "-Wextra", "-Werror", "-Wshadow",
+            "-I", str(REPO / "bixi/tests/stub_inc"),
+            str(REPO / "bixi/euicc/bixi-lpac-qmi-qrtr.c"),
+            str(REPO / "bixi/tests/test_qmi_qrtr.c"),
+            "-Wl,--wrap=socket",
+            "-Wl,--wrap=getsockname",
+            "-Wl,--wrap=setsockopt",
+            "-Wl,--wrap=sendto",
+            "-Wl,--wrap=recvfrom",
+            "-Wl,--wrap=poll",
+            "-Wl,--wrap=close",
+            "-o", str(out_bin),
+        ]
+        subprocess.run(cmd, check=True)
+        r = subprocess.run([str(out_bin)], check=True, capture_output=True, text=True)
+        self.assertIn("T1-T6", r.stdout)
+
+    def test_fault4_iw_station_dump_and_hostapd_cli_fallback(self):
+        # Real WCN7860 ath12k SoftAP sample: signal avg is 0 dBm, ack signals carry real RSSI
+        wcn7860_sample = '''Station aa:bb:cc:dd:ee:01 (on wlan0)
+	inactive time:	120 ms
+	rx bytes:	1048576
+	tx bytes:	2097152
+	signal avg:	0 dBm
+	last ack signal:	-46 dBm
+	avg ack signal:	-45 dBm
+	tx bitrate:	1200.9 MBit/s EHT-MCS 11
+	rx bitrate:	860.3 MBit/s EHT-MCS 9
+	connected time:	300 seconds
+Station aa:bb:cc:dd:ee:02 (on wlan0)
+	signal avg:	0 dBm
+	signal:	-58 dBm
+	avg ack signal:	-60 dBm
+Station aa:bb:cc:dd:ee:03 (on wlan0)
+	signal:	-58 dBm
+	signal avg:	0 dBm
+Station aa:bb:cc:dd:ee:04 (on wlan0)
+	signal avg:	0 dBm
+	last ack signal:	-51 dBm
+Station aa:bb:cc:dd:ee:05 (on wlan0)
+	signal avg:	0 dBm
+	signal:	12 dBm
+	avg ack signal:	-150 dBm
+	last ack signal:	0 dBm
+'''
+        parsed = b._parse_iw_station_dump(wcn7860_sample)
+        by_mac = {row["mac"]: row for row in parsed}
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["signal"], -45)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["signal_dbm"], -45)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:01"]["ack_signal"], -45)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:02"]["signal"], -58)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:02"]["ack_signal"], -60)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:03"]["signal"], -58)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:04"]["signal"], -51)
+        self.assertEqual(by_mac["aa:bb:cc:dd:ee:04"]["ack_signal"], -51)
+        self.assertIsNone(by_mac["aa:bb:cc:dd:ee:05"]["signal"])
+        self.assertIsNone(by_mac["aa:bb:cc:dd:ee:05"]["signal_dbm"])
+        self.assertIsNone(by_mac["aa:bb:cc:dd:ee:05"]["ack_signal"])
+
+        # Test hostapd_cli -p <ctrl_dir> -i <iface> sta <mac> fallback in hotspot_clients()
+        ctrl_dir = self.tmp / "hs" / "hostapd"
+        ctrl_dir.mkdir(parents=True)
+        fake_iw = self.tmp / "iw"
+        fake_hapd = self.tmp / "hostapd_cli"
+        for fp in (fake_iw, fake_hapd):
+            fp.write_text("#!/bin/sh\nexit 0\n")
+            fp.chmod(0o755)
+        iw_zero_out = '''Station aa:bb:cc:dd:ee:10 (on wlan0)
+	signal avg:	0 dBm
+Station aa:bb:cc:dd:ee:11 (on wlan0)
+	signal avg:	0 dBm
+'''
+        seen_cmds = []
+
+        def fake_run_cmd(cmd, timeout=5.0):
+            seen_cmds.append(list(cmd))
+            if cmd[0] == str(fake_iw):
+                return 0, iw_zero_out, ""
+            if cmd[0] == str(fake_hapd):
+                mac = cmd[-1]
+                if mac == "aa:bb:cc:dd:ee:10":
+                    return 0, "aa:bb:cc:dd:ee:10\nflags=[AUTH][ASSOC]\nsignal=-64\n", ""
+                return 0, "aa:bb:cc:dd:ee:11\nsignal=0\n", ""
+            return 1, "", "unexpected"
+
+        b.HOTSPOT_DIR = self.tmp / "hs"
+        b.IW_BIN = str(fake_iw)
+        b.HOSTAPD_CLI_BIN = str(fake_hapd)
+        b._hotspot_iface = lambda: "wlan0"
+        b.read_hotspot_status = lambda: {"active": True, "leases": []}
+        b._run_cmd = fake_run_cmd
+
+        res = b.hotspot_clients()
+        self.assertTrue(res["ok"])
+        clients = {c["mac"]: c for c in res["clients"]}
+        self.assertEqual(clients["aa:bb:cc:dd:ee:10"]["signal"], -64)
+        self.assertEqual(clients["aa:bb:cc:dd:ee:10"]["signal_dbm"], -64)
+        self.assertIsNone(clients["aa:bb:cc:dd:ee:11"]["signal"])
+        self.assertIsNone(clients["aa:bb:cc:dd:ee:11"]["signal_dbm"])
+        hapd_calls = [c for c in seen_cmds if c[0] == str(fake_hapd)]
+        self.assertEqual(len(hapd_calls), 2)
+        self.assertEqual(hapd_calls[0], [str(fake_hapd), "-p", str(ctrl_dir), "-i", "wlan0", "sta", "aa:bb:cc:dd:ee:10"])
+
+    def _make_lpac(self, name: str, script: str) -> Path:
+        p = self.tmp / name
+        p.write_text(script)
+        p.chmod(0o755)
+        return p
+
+    def setUp(self):
+        super().setUp()
+        b.EUICC_LOCK_FILE = self.tmp / "euicc.lock"
+        b.EUICC_RUN_DIR = self.tmp / "euicc-run"
+
+    def test_fault2_find_lpac_strict_and_error_classification(self):
+        b._lpac_cap_cache.clear()
+        # 1. Binary without qmi_qrtr (e.g. generic /usr/bin/lpac) must be rejected -> lpac_missing
+        no_qrtr = self._make_lpac("lpac-no-qrtr", '''#!/usr/bin/env python3
+import json, sys
+if sys.argv[1:] == ["driver", "list"]:
+    print(json.dumps({"type":"driver","payload":{"LPAC_APDU":["stdio","pcsc"],"LPAC_HTTP":["curl"]}}))
+    sys.exit(0)
+sys.exit(1)
+''')
+        b.LPAC_BIN = str(no_qrtr)
+        # Ensure we do not accidentally pick up a real host /usr/local/bin/bixi-lpac during test
+        orig_supports = b._lpac_supports_qmi_qrtr
+        b._lpac_supports_qmi_qrtr = lambda path: False if path == "/usr/local/bin/bixi-lpac" else orig_supports(path)
+        self.assertIsNone(b._find_lpac())
+        r_miss = b.euicc_status(0)
+        self.assertFalse(r_miss["ok"])
+        self.assertEqual(r_miss["error"], "lpac_missing")
+
+        # 2. Valid qmi_qrtr binary + all error classes & redaction
+        lpac = self._make_lpac("bixi-lpac-err", FAKE_LPAC_PY)
+        state_path = Path(str(lpac) + ".state.json")
+        log_path = Path(str(lpac) + ".log")
+        b.LPAC_BIN = str(lpac)
+        b._lpac_cap_cache.clear()
+        self.assertEqual(b._find_lpac(), str(lpac))
+
+        cases = [
+            ("qmi_qrtr: [ERR:QRTR_UNAVAILABLE] UIM service not found on NAS QRTR node(s)", "qrtr_service_unavailable", 1),
+            ("qmi_qrtr: [ERR:NO_SIM] open_logical_channel failed (qmi_err=0x0034)", "no_sim", 1),
+            ("qmi_qrtr: [ERR:CHANNEL_RANGE] logical channel 4 outside allowed range 1..3", "channel_open_failed", 1),
+            ("qmi_qrtr: [ERR:CHANNEL_OPEN] open_logical_channel failed (qmi_err=0x0044)", "channel_open_failed", 1),
+            ("qmi_qrtr: [ERR:APDU_IO] send_apdu response too short (1 bytes)", "apdu_reply", 1),
+            ("unexpected fatal crash without marker", "lpac_exec_failed", 1),
+            ("qmi_qrtr: [ERR:AID_NOT_FOUND] open_logical_channel failed (qmi_err=0x0003, sw=6a82)", "not_euicc", len(b._EUICC_FALLBACK_AIDS)),
+        ]
+        for stderr_line, expected_code, expected_attempts in cases:
+            if log_path.exists():
+                log_path.unlink()
+            state_path.write_text(json.dumps({
+                "eid": self.EID, "profiles": [], "notifications": [],
+                "fail_stderr": stderr_line, "fail_rc": 1,
+            }))
+            res = b.euicc_status(0)
+            self.assertFalse(res["ok"], stderr_line)
+            self.assertEqual(res["error"], expected_code, (stderr_line, res))
+            attempts = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+            self.assertEqual(len(attempts), expected_attempts, (stderr_line, attempts))
+
+        # 3. Verify stderr diagnostic redaction strips LPA secrets & >=16-char hex/digits while keeping short codes
+        secret_line = (
+            "qmi_qrtr: [ERR:CHANNEL_OPEN] qmi_err=0x0044 sw=6a82 "
+            "LPA:1$smdp.example.com$MYSECRETACTIVATIONTOKEN999 "
+            "eid=89049032000000000000000000005678 apdu=A0000005591010FFFFFFFF8900000100"
+        )
+        diag = b._sanitize_lpac_diag([secret_line])
+        self.assertIn("[ERR:CHANNEL_OPEN]", diag)
+        self.assertIn("qmi_err=0x0044", diag)
+        self.assertIn("sw=6a82", diag)
+        self.assertIn("<REDACTED_LPA>", diag)
+        self.assertNotIn("MYSECRETACTIVATIONTOKEN999", diag)
+        self.assertNotIn("89049032000000000000000000005678", diag)
+        self.assertNotIn("A0000005591010FFFFFFFF8900000100", diag)
+
+    def test_fault2_multi_aid_fallback_and_propagation(self):
+        b._lpac_cap_cache.clear()
+        lpac = self._make_lpac("bixi-lpac-fb", FAKE_LPAC_PY)
+        state_path = Path(str(lpac) + ".state.json")
+        log_path = Path(str(lpac) + ".log")
+        b.LPAC_BIN = str(lpac)
+
+        target_aid = b._EUICC_SE_AIDS[1]
+        state_path.write_text(json.dumps({
+            "eid": self.EID,
+            "allowed_aids": [target_aid],
+            "profiles": [{
+                "iccid": self.ICCID, "profileState": "enabled",
+                "profileNickname": "eSTK-SE1", "serviceProviderName": "Carrier", "profileName": "P1",
+            }],
+            "notifications": [],
+        }))
+
+        res = b.euicc_status(0)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["eid"], self.EID)
+        self.assertEqual(res["aid"], target_aid)
+        self.assertEqual(len(res["profiles"]), 1)
+
+        calls = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+        chip_aids = [c["aid_env"] for c in calls if c["argv"] == ["chip", "info"]]
+        self.assertEqual(chip_aids, [b._EUICC_ISDR, b._EUICC_ESTK, b._EUICC_SE_AIDS[0], target_aid])
+        prof_calls = [c for c in calls if c["argv"] == ["profile", "list"]]
+        notif_calls = [c for c in calls if c["argv"] == ["notification", "list"]]
+        self.assertTrue(prof_calls and all(c["aid_env"] == target_aid for c in prof_calls))
+        self.assertTrue(notif_calls and all(c["aid_env"] == target_aid for c in notif_calls))
+
+        # Standard ISD-R hit still returns aid == "" when caller did not pass explicit aid
+        log_path.unlink()
+        state_path.write_text(json.dumps({
+            "eid": self.EID,
+            "allowed_aids": [b._EUICC_ISDR],
+            "profiles": [],
+            "notifications": [],
+        }))
+        res_std = b.euicc_status(0)
+        self.assertTrue(res_std["ok"])
+        self.assertEqual(res_std["aid"], "")
 
 
 if __name__ == "__main__":

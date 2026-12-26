@@ -261,6 +261,7 @@ chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/traffic-policy" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/euicc" \
     "$MACHINE_DIR/usr/libexec/rpcd/unisoc-euicc" \
+    "$MACHINE_DIR/usr/libexec/rpcd/unisoc-network-performance" \
     "$MACHINE_DIR/usr/libexec/rpcd/bixi-wifi"
 chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/battery-history.uc" \
@@ -269,7 +270,11 @@ chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/rpcd/ucode/bixi_system.uc" \
     "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-bixi-wifi.json" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/luci-app-bixi-wifi.json" \
+    "$MACHINE_DIR/usr/share/rpcd/acl.d/unisoc-network-performance.json" \
+    "$MACHINE_DIR/www/luci-static/resources/mu300/network-performance.js" \
+    "$MACHINE_DIR/www/luci-static/resources/mu300/flow-offload.js" \
     "$MACHINE_DIR/www/luci-static/resources/view/mu300/bixi_wifi.js" \
+    "$MACHINE_DIR/www/luci-static/resources/view/mu300/home.js" \
     "$MACHINE_DIR/www/luci-static/resources/view/mu300/euicc.js" \
     "$MACHINE_DIR/usr/share/luci/menu.d/unisoc-euicc.json" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/unisoc-euicc.json" \

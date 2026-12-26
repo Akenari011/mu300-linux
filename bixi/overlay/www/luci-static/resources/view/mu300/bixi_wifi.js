@@ -55,9 +55,9 @@ return view.extend({
 	render: function(results) {
 		M.injectCss();
 		M.localizeMenu();
-		var initialCfg = Array.isArray(results) ? results[0] : (results || {});
-		var initialClients = Array.isArray(results) ? results[1] : null;
-		var initialIdle = Array.isArray(results) ? results[2] : {};
+		var initialCfg = (Array.isArray(results) ? results[0] : results) || {};
+		var initialClients = (Array.isArray(results) ? results[1] : null) || null;
+		var initialIdle = (Array.isArray(results) ? results[2] : null) || {};
 		var root = document.createElement('div');
 		root.className = 'mud';
 		root.innerHTML = `
@@ -116,6 +116,7 @@ return view.extend({
     <div class="bw-pw"><input id="bw-pass" type="password" maxlength="63" placeholder="留空保持当前密码" autocomplete="new-password"><button class="mud-btn" id="bw-eye" type="button">显示</button></div>
    </div>
    <label class="bw-toggle"><input type="checkbox" id="bw-hidden"> 隐藏网络名称（不广播 SSID）</label>
+   <div class="bw-field"><label for="bw-idle">无客户端自动休眠</label><select id="bw-idle"><option value="0">关闭（常开不休眠）</option><option value="5">5 分钟无客户端后休眠</option><option value="10">10 分钟无客户端后休眠</option><option value="15">15 分钟无客户端后休眠</option><option value="30">30 分钟无客户端后休眠</option><option value="60">60 分钟无客户端后休眠</option></select><div class="bw-muted">仅在未接外接电源且热点运行满 5 分钟后生效；修改立即保存。</div></div>
   </div>
   <div>
    <div class="bw-field"><label for="bw-band">频段</label><select id="bw-band"><option value="bg">2.4 GHz（穿墙兼容）</option><option value="a">5 GHz（高速稳定）</option><option value="6ghz">6 GHz（Wi-Fi 6E/7 · 需 WPA3）</option></select></div>
@@ -172,10 +173,11 @@ return view.extend({
 		}
 
 		function ensureOption(sel, value, label) {
-			if (!value) return;
-			for (var i = 0; i < sel.options.length; i++) if (sel.options[i].value === value) return;
+			if (!sel || !sel.options || value == null || value === '') return;
+			var v = String(value);
+			for (var i = 0; i < sel.options.length; i++) if (sel.options[i].value === v) return;
 			var opt = document.createElement('option');
-			opt.value = value; opt.textContent = label || value;
+			opt.value = v; opt.textContent = label || v;
 			sel.appendChild(opt);
 		}
 
@@ -206,8 +208,10 @@ return view.extend({
 
 		function syncBandRules() {
 			var b = q('band').value, secSel = q('sec'), stdSel = q('std');
-			secSel.querySelector('option[value="open"]').disabled = (b === '6ghz');
-			stdSel.querySelector('option[value="5"]').disabled = (b === '6ghz');
+			var openOpt = secSel && secSel.querySelector('option[value="open"]');
+			var std5Opt = stdSel && stdSel.querySelector('option[value="5"]');
+			if (openOpt) openOpt.disabled = (b === '6ghz');
+			if (std5Opt) std5Opt.disabled = (b === '6ghz');
 			if (b === '6ghz') {
 				secSel.value = 'wpa3';
 				if (stdSel.value === '5') stdSel.value = '6';
@@ -245,11 +249,14 @@ return view.extend({
 				var name = st.hostname || '未知设备';
 				var nameTd = cellText(name);
 				var macTd = cellText(st.mac || '--', 'bw-mono');
-				var sigText = st.signal != null ? (st.signal + ' dBm · ' + signalQuality(Number(st.signal))) : '--';
-				if (st.ack_signal != null) macTd.title = 'ACK 信号: ' + st.ack_signal + ' dBm';
+				var sigNum = (st.signal === null || st.signal === undefined || st.signal === '') ? NaN : Number(st.signal);
+				var hasSig = isFinite(sigNum) && sigNum >= -120 && sigNum < 0;
+				var sigText = hasSig ? (sigNum + ' dBm · ' + signalQuality(sigNum)) : '--';
+				var ackNum = (st.ack_signal === null || st.ack_signal === undefined || st.ack_signal === '') ? NaN : Number(st.ack_signal);
+				if (isFinite(ackNum) && ackNum >= -120 && ackNum < 0) macTd.title = 'ACK 信号: ' + ackNum + ' dBm';
 				var sigTd = cellText(sigText);
-				if (st.signal != null) {
-					sigTd.style.color = Number(st.signal) >= -70 ? '#37c978' : (Number(st.signal) >= -80 ? '#e2b93b' : '#ef6461');
+				if (hasSig) {
+					sigTd.style.color = sigNum >= -70 ? '#37c978' : (sigNum >= -80 ? '#e2b93b' : '#ef6461');
 				}
 				var rateTd = twoLine('↑ ' + fmtRate(st.uplink_mbps != null ? st.uplink_mbps : st.rx_rate), '↓ ' + fmtRate(st.downlink_mbps != null ? st.downlink_mbps : st.tx_rate));
 				var durTd = cellText(fmtDuration(st.connected_time != null ? st.connected_time : st.uptime));
@@ -263,11 +270,11 @@ return view.extend({
 					clientsBusy = true; btn.disabled = true; btn.textContent = '断开中…';
 					callKick(st.mac).then(function(r) {
 						if (r && r.ok) {
-							M.toast('已断开客户端 ' + st.mac, 'success');
+							M.toast('已断开客户端 ' + st.mac, { type: 'success' });
 							q('msg').textContent = '已踢出 ' + st.mac + '，客户端列表稍后自动更新。';
 							setTimeout(function() { clientsBusy = false; refreshClients(); }, 600);
 						} else {
-							M.toast((r && r.error) || '断开失败', 'error');
+							M.toast((r && r.error) || '断开失败', { type: 'error' });
 							q('msg').textContent = '断开失败：' + ((r && r.error) || '未知错误');
 							clientsBusy = false; btn.disabled = false; btn.textContent = '断开连接';
 						}
@@ -313,26 +320,30 @@ return view.extend({
 		q('clients-refresh').onclick = function() { refreshClients(false); };
 
 		function paintIdle(data) {
-			var m = data && data.minutes != null ? Number(data.minutes) : 0;
-			ensureOption(q('idle'), String(m), m + ' 分钟无客户端后休眠');
-			q('idle').value = String(m);
+			var sel = q('idle');
+			if (!sel) return;
+			var raw = data && data.minutes != null && data.minutes !== '' ? Number(data.minutes) : 0;
+			var m = (isFinite(raw) && raw >= 0 && raw <= 120) ? Math.floor(raw) : 0;
+			ensureOption(sel, String(m), m === 0 ? '关闭（常开不休眠）' : (m + ' 分钟无客户端后休眠'));
+			sel.value = String(m);
 		}
 		paintIdle(initialIdle);
 
-		q('idle').onchange = function() {
-			var minutes = Number(q('idle').value);
-			q('idle').disabled = true;
+		var idleSel = q('idle');
+		if (idleSel) idleSel.onchange = function() {
+			var minutes = Number(idleSel.value);
+			idleSel.disabled = true;
 			callIdleSet(minutes).then(function(r) {
 				if (r && r.ok) {
 					paintIdle(r);
-					M.toast(minutes ? ('无客户端自动休眠已设为 ' + minutes + ' 分钟') : '已关闭无客户端自动休眠', 'success');
+					M.toast(minutes ? ('无客户端自动休眠已设为 ' + minutes + ' 分钟') : '已关闭无客户端自动休眠', { type: 'success' });
 				} else {
-					M.toast((r && r.error) || '自动休眠设置保存失败', 'error');
-					callIdleGet().then(paintIdle);
+					M.toast((r && r.error) || '自动休眠设置保存失败', { type: 'error' });
+					callIdleGet().then(paintIdle).catch(function() {});
 				}
 			}).catch(function(e) {
-				M.toast('自动休眠设置失败：' + e.message, 'error');
-			}).finally(function() { q('idle').disabled = false; });
+				M.toast('自动休眠设置失败：' + e.message, { type: 'error' });
+			}).finally(function() { idleSel.disabled = false; });
 		};
 
 		function closeQrModal() { q('qr-modal').hidden = true; }
@@ -392,12 +403,12 @@ return view.extend({
 				if (r && r.ok) {
 					paintStatus(r.config || {}); fillForm(r.config || {});
 					q('msg').textContent = '已应用并生效！';
-					M.toast('Wi-Fi 热点配置已生效', 'success');
+					M.toast('Wi-Fi 热点配置已生效', { type: 'success' });
 					setTimeout(function() { refreshClients(true); }, 1200);
 				} else {
 					var err = (r && r.error) || '应用失败';
 					q('msg').textContent = '失败：' + err;
-					M.toast(err, 'error');
+					M.toast(err, { type: 'error' });
 				}
 			}).catch(function(e) {
 				q('msg').textContent = '请求超时或连接中断（若你正连着热点，请重新连回后刷新）：' + e.message;

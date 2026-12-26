@@ -1556,15 +1556,56 @@ def _hotspot_txpower(iface: str | None = None) -> int | float | None:
     return _parse_iw_txpower(out)
 
 
+def _parse_valid_dbm(val: str) -> int | None:
+    sm = re.search(r"(-?\d+)", val or "")
+    if not sm:
+        return None
+    v = int(sm.group(1))
+    return v if -120 <= v < 0 else None
+
+
 def _parse_iw_station_dump(text: str) -> list[dict[str, Any]]:
     stations: list[dict[str, Any]] = []
     cur: dict[str, Any] | None = None
+    sig_parts: dict[str, int | None] = {}
+
+    def finalize_station() -> None:
+        if cur is None:
+            return
+        ack_sig = next(
+            (v for v in (sig_parts.get("avg_ack"), sig_parts.get("last_ack"), sig_parts.get("ack_compat")) if v is not None),
+            None,
+        )
+        best_sig = next(
+            (
+                v
+                for v in (
+                    sig_parts.get("signal_avg"),
+                    sig_parts.get("signal"),
+                    sig_parts.get("avg_ack"),
+                    sig_parts.get("last_ack"),
+                    sig_parts.get("ack_compat"),
+                )
+                if v is not None
+            ),
+            None,
+        )
+        cur["ack_signal"] = ack_sig
+        cur["signal"] = cur["signal_dbm"] = best_sig
+        stations.append(cur)
+
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         m = re.match(r"^Station\s+((?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2})\s*\(", line)
         if m:
-            if cur is not None:
-                stations.append(cur)
+            finalize_station()
+            sig_parts = {
+                "signal_avg": None,
+                "signal": None,
+                "avg_ack": None,
+                "last_ack": None,
+                "ack_compat": None,
+            }
             cur = {
                 "mac": m.group(1).lower(),
                 "ip": None,
@@ -1606,17 +1647,20 @@ def _parse_iw_station_dump(text: str) -> list[dict[str, Any]]:
                 v = int(v)
             cur["rx_rate"] = cur["rx_rate_mbps"] = cur["uplink_mbps"] = v
         elif key == "signal avg":
-            sm = re.search(r"(-?\d+)", val)
-            if sm:
-                cur["signal"] = cur["signal_dbm"] = int(sm.group(1))
-        elif key == "signal" and cur.get("signal") is None:
-            sm = re.search(r"(-?\d+)", val)
-            if sm:
-                cur["signal"] = cur["signal_dbm"] = int(sm.group(1))
+            if sig_parts["signal_avg"] is None:
+                sig_parts["signal_avg"] = _parse_valid_dbm(val)
+        elif key == "signal":
+            if sig_parts["signal"] is None:
+                sig_parts["signal"] = _parse_valid_dbm(val)
+        elif key == "avg ack signal":
+            if sig_parts["avg_ack"] is None:
+                sig_parts["avg_ack"] = _parse_valid_dbm(val)
+        elif key == "last ack signal":
+            if sig_parts["last_ack"] is None:
+                sig_parts["last_ack"] = _parse_valid_dbm(val)
         elif key in ("ack signal", "ack_signal"):
-            sm = re.search(r"(-?\d+)", val)
-            if sm:
-                cur["ack_signal"] = int(sm.group(1))
+            if sig_parts["ack_compat"] is None:
+                sig_parts["ack_compat"] = _parse_valid_dbm(val)
         elif key in ("tx bytes", "rx bytes"):
             nm = re.match(r"^(\d+)", val)
             if nm:
@@ -1633,8 +1677,7 @@ def _parse_iw_station_dump(text: str) -> list[dict[str, Any]]:
             im = re.search(r"(\d+)\s*ms", val)
             if im:
                 cur["inactive_time_ms"] = int(im.group(1))
-    if cur is not None:
-        stations.append(cur)
+    finalize_station()
     return stations
 
 
@@ -1658,6 +1701,27 @@ def hotspot_clients() -> dict[str, Any]:
             station_error = _last_line(err or out, "iw station dump failed")
     else:
         station_error = "iw not found"
+
+    if iface and any(item.get("signal") is None for item in stations):
+        hapd_cli = _find_bin(HOSTAPD_CLI_BIN, ("/usr/sbin/hostapd_cli", "/sbin/hostapd_cli"))
+        ctrl_dir = HOTSPOT_DIR / "hostapd"
+        if hapd_cli and ctrl_dir.is_dir():
+            for item in stations:
+                mac = item.get("mac") or ""
+                if item.get("signal") is not None or not _MAC_RE.fullmatch(mac):
+                    continue
+                rc, out, _ = _run_cmd([hapd_cli, "-p", str(ctrl_dir), "-i", iface, "sta", mac], timeout=2.0)
+                if rc != 0 or not out:
+                    continue
+                for line in out.splitlines():
+                    if "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k.strip().lower() == "signal":
+                        sig = _parse_valid_dbm(v.strip())
+                        if sig is not None:
+                            item["signal"] = item["signal_dbm"] = sig
+                        break
 
     for item in stations:
         lease = leases.get(item["mac"])
@@ -4231,25 +4295,138 @@ EUICC_RUN_DIR = Path(os.environ.get("BIXI_EUICC_RUN_DIR", "/run/bixi-owrt/euicc"
 EUICC_TRUST_DIR = Path(os.environ.get("BIXI_EUICC_TRUST_DIR", "/usr/local/share/bixi-euicc/trust"))
 _EUICC_LOCAL = threading.local()
 _EUICC_ISDR = "A0000005591010FFFFFFFF8900000100"
-_EUICC_SE_AIDS = ("A06573746B6D65FFFF4953442D522030", "A06573746B6D65FFFF4953442D522031")
 _EUICC_ESTK = "A06573746B6D65FFFFFFFFFFFF6D6774"
-_EUICC_AIDS = (_EUICC_ISDR, _EUICC_ESTK, *_EUICC_SE_AIDS)
+_EUICC_SE_AIDS = ("A06573746B6D65FFFF4953442D522030", "A06573746B6D65FFFF4953442D522031")
+_EUICC_COMPAT_AIDS = (
+    "A0000005591010FFFFFFFF8900050500",
+    "A0000005591010FFFFFFFF8900000177",
+)
+_EUICC_FALLBACK_AIDS = (_EUICC_ISDR, _EUICC_ESTK, *_EUICC_SE_AIDS, *_EUICC_COMPAT_AIDS)
+_EUICC_AIDS = _EUICC_FALLBACK_AIDS
 _EID_RE = re.compile(r"[0-9]{32}")
 _ICCID_RE = re.compile(r"[0-9]{18,22}")
+_LPAC_LPA_SECRET_RE = re.compile(r"LPA:1\$\S+", re.IGNORECASE)
+_LPAC_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{16,}\b")
+_LPAC_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_lpac_cap_cache: dict[str, tuple[int, int, bool]] = {}
 
 
 class EuiccError(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str, diagnostic: str = ""):
         super().__init__(code)
         self.code = code
+        self.diagnostic = diagnostic
+
+
+def _lpac_supports_qmi_qrtr(path: str) -> bool:
+    if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return False
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    cache_key = os.path.abspath(path)
+    cached = _lpac_cap_cache.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    supported = False
+    try:
+        res = subprocess.run(
+            [path, "driver", "list"],
+            env=dict(SAFE_ENV),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0 and res.stdout:
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(data, dict):
+                    payload = data.get("payload")
+                    if isinstance(payload, dict):
+                        apdu = payload.get("LPAC_APDU")
+                        if isinstance(apdu, list) and "qmi_qrtr" in apdu:
+                            supported = True
+                            break
+    except (OSError, subprocess.SubprocessError):
+        supported = False
+    _lpac_cap_cache[cache_key] = (st.st_mtime_ns, st.st_size, supported)
+    return supported
 
 
 def _find_lpac() -> str | None:
-    found = _find_bin(LPAC_BIN, ("/usr/local/bin/bixi-lpac", "/usr/bin/lpac"))
-    if found:
-        return found
-    candidate = shutil.which("lpac", path=SAFE_ENV["PATH"])
-    return candidate if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) else None
+    seen: set[str] = set()
+    for cand in (LPAC_BIN, "/usr/local/bin/bixi-lpac"):
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        if _lpac_supports_qmi_qrtr(cand):
+            return cand
+    return None
+
+
+def _sanitize_lpac_diag(lines: list[str]) -> str:
+    if not lines:
+        return ""
+    joined = " | ".join(line for line in lines if line)
+    joined = _LPAC_LPA_SECRET_RE.sub("<REDACTED_LPA>", joined)
+    joined = _LPAC_LONG_HEX_RE.sub("<HEX>", joined)
+    joined = _LPAC_CTRL_RE.sub(" ", joined)
+    joined = re.sub(r"\s+", " ", joined).strip()
+    return joined[:300]
+
+
+def _classify_lpac_failure(rc: int, final: dict[str, Any] | None, err_lines: list[str]) -> str:
+    err_raw = "\n".join(err_lines)
+    err_low = err_raw.lower()
+    lpa_msg = str((final or {}).get("message") or "").lower()
+    lpa_data = str((final or {}).get("data") or "").lower()
+    combined = f"{err_low}\n{lpa_msg}\n{lpa_data}"
+    if "no apdu driver found" in err_low:
+        return "lpac_missing"
+    if (
+        "[err:qrtr_unavailable]" in err_low
+        or "socket(af_qipcrtr)" in err_low
+        or "uim service not found" in err_low
+        or "getsockname failed" in err_low
+    ):
+        return "qrtr_service_unavailable"
+    if "[err:no_sim]" in err_low or "qmi_err=0x0034" in err_low:
+        return "no_sim"
+    if (
+        "[err:aid_not_found]" in err_low
+        or "sw=6a82" in err_low
+        or "sw=6a88" in err_low
+        or "sw=6999" in err_low
+        or "qmi_err=0x0050" in err_low
+    ):
+        return "not_euicc"
+    if (
+        "[err:channel_range]" in err_low
+        or "[err:channel_open]" in err_low
+        or "qmi_err=0x0044" in err_low
+    ):
+        return "channel_open_failed"
+    if (
+        "[err:apdu_io]" in err_low
+        or "send_apdu failed" in err_low
+        or "response too short" in err_low
+    ):
+        return "apdu_reply"
+    if any(tok in combined for tok in ("ssl", "tls", "certificate", "cert verify", "cafile")):
+        return "server_tls"
+    if any(tok in combined for tok in ("timed out", "operation timeout", "curl_timeout")):
+        return "server_timeout"
+    if any(tok in combined for tok in ("es9p_", "could not resolve", "couldn't connect", "failed to connect", "http error")):
+        return "server_unavailable"
+    return "lpac_exec_failed"
 
 
 _euicc_trust_cache: list[str] = []
@@ -4404,7 +4581,7 @@ def _run_lpac(args: list[str], slot_idx: int, aid: str, timeout_sec: float = 600
             stderr=subprocess.PIPE, env=env, start_new_session=True, bufsize=0,
         )
     except OSError:
-        raise EuiccError("lpac_missing" if not os.path.exists(lpac_bin) else "lpac_failed")
+        raise EuiccError("lpac_missing" if not os.path.exists(lpac_bin) else "lpac_exec_failed")
     if control is not None:
         control["process"] = proc
     if not interactive_preview:
@@ -4437,6 +4614,8 @@ def _run_lpac(args: list[str], slot_idx: int, aid: str, timeout_sec: float = 600
     deadline = time.monotonic() + timeout_sec
     ended: set[str] = set()
     sizes = {"out": 0, "err": 0}
+    err_lines: list[str] = []
+    err_bytes = 0
 
     def stop_child() -> None:
         if proc.poll() is None:
@@ -4472,7 +4651,17 @@ def _run_lpac(args: list[str], slot_idx: int, aid: str, timeout_sec: float = 600
             if len(line) > 16 * 1024 * 1024 or sizes[name] > 128 * 1024 * 1024:
                 stop_child()
                 raise EuiccError("lpac_reply")
-            if name == "err" or not line.strip():
+            if name == "err":
+                text_line = line[:240].decode("utf-8", errors="replace").strip()
+                if text_line:
+                    while len(err_lines) >= 16 or (err_bytes + len(text_line) > 2048 and err_lines):
+                        removed = err_lines.pop(0)
+                        err_bytes -= len(removed)
+                    if err_bytes + len(text_line) <= 2048:
+                        err_lines.append(text_line)
+                        err_bytes += len(text_line)
+                continue
+            if not line.strip():
                 continue
             try:
                 item = json.loads(line.decode("utf-8"))
@@ -4541,7 +4730,17 @@ def _run_lpac(args: list[str], slot_idx: int, aid: str, timeout_sec: float = 600
             stop_child()
             raise EuiccError("operation_timeout")
         if rc != 0 or not final or final.get("code") != 0:
-            raise EuiccError("lpac_failed")
+            err_code = _classify_lpac_failure(rc, final, err_lines)
+            diag = _sanitize_lpac_diag(err_lines)
+            lpa_msg = str((final or {}).get("message") or "")[:120]
+            aid_tag = (aid or _EUICC_ISDR)
+            aid_short = f"{aid_tag[:12]}..{aid_tag[-4:]}" if len(aid_tag) > 16 else aid_tag
+            print(
+                f"bixi-owrt-bridge: euicc lpac failed code={err_code} rc={rc} slot={slot_idx} "
+                f"aid={aid_short} msg={lpa_msg!r} diag={diag!r}",
+                file=sys.stderr,
+            )
+            raise EuiccError(err_code, diag)
         return final.get("data")
     except Exception:
         stop_child()
@@ -4598,34 +4797,79 @@ def _euicc_perform(data: dict[str, Any], progress_cb: Any = None,
                    cancel_event: threading.Event | None = None,
                    control: dict[str, Any] | None = None) -> dict[str, Any]:
     slot_idx = int(data["slot"])
-    aid = data.get("aid") or _EUICC_ISDR
+    explicit_aid = data.get("aid") or ""
+    effective_aid = explicit_aid or _EUICC_ISDR
     action = data["action"]
 
     def run_lpac(args: list[str], timeout_sec: float = 120.0, preview: bool = False) -> Any:
-        return _run_lpac(args, slot_idx, aid, timeout_sec=timeout_sec, progress_cb=progress_cb,
+        return _run_lpac(args, slot_idx, effective_aid, timeout_sec=timeout_sec, progress_cb=progress_cb,
                          cancel_event=cancel_event, interactive_preview=preview, control=control)
 
+    _hard_errors = {
+        "lpac_missing",
+        "qrtr_service_unavailable",
+        "no_sim",
+        "cancelled",
+        "operation_timeout",
+        "operation_busy",
+        "lpac_exec_failed",
+    }
+
     with _euicc_global_lock():
-        try:
-            info = _clean_euicc_info(run_lpac(["chip", "info"], timeout_sec=90.0))
-        except EuiccError as exc:
-            if exc.code == "lpac_failed":
-                raise EuiccError("not_euicc")
-            raise
+        candidates = (explicit_aid,) if explicit_aid else _EUICC_FALLBACK_AIDS
+        info: dict[str, Any] | None = None
+        saw_not_euicc = False
+        last_exc: EuiccError | None = None
+        for cand in candidates:
+            try:
+                info = _clean_euicc_info(
+                    _run_lpac(
+                        ["chip", "info"],
+                        slot_idx,
+                        cand,
+                        timeout_sec=90.0,
+                        progress_cb=progress_cb,
+                        cancel_event=cancel_event,
+                        control=control,
+                    )
+                )
+                effective_aid = cand
+                break
+            except EuiccError as exc:
+                if exc.code in _hard_errors:
+                    raise
+                if exc.code == "channel_open_failed":
+                    dlow = exc.diagnostic.lower()
+                    if "channel_range" in dlow or "qmi_err=0x0044" in dlow:
+                        raise
+                if exc.code in ("not_euicc", "apdu_select", "channel_open_failed"):
+                    if exc.code in ("not_euicc", "apdu_select"):
+                        saw_not_euicc = True
+                    last_exc = exc
+                    continue
+                raise
+        if info is None:
+            if saw_not_euicc:
+                raise EuiccError("not_euicc", last_exc.diagnostic if last_exc else "")
+            if last_exc is not None:
+                raise last_exc
+            raise EuiccError("not_euicc")
         if action == "scan" and data.get("scan_se"):
             mask = 0
             for idx, se_aid in enumerate(_EUICC_SE_AIDS):
+                if effective_aid == se_aid:
+                    mask |= 1 << idx
+                    continue
                 try:
                     _clean_euicc_info(_run_lpac(["chip", "info"], slot_idx, se_aid, timeout_sec=60.0,
                                                 cancel_event=cancel_event))
                     mask |= 1 << idx
                 except EuiccError as exc:
-                    if exc.code in ("cancelled", "operation_timeout"):
+                    if exc.code in ("cancelled", "operation_timeout", "qrtr_service_unavailable", "no_sim"):
                         raise
             info["ses"] = mask
         expected_eid = data.get("eid") or data.get("_expected_eid") or ""
         if expected_eid and info["eid"] != expected_eid:
-            raise EuiccError("card_changed")
             raise EuiccError("card_changed")
 
         before_notifications = None
@@ -4648,7 +4892,7 @@ def _euicc_perform(data: dict[str, Any], progress_cb: Any = None,
             try:
                 run_lpac(args, timeout_sec=120.0)
             except EuiccError as error:
-                if action != "delete" or error.code != "lpac_failed":
+                if action != "delete" or error.code not in ("lpac_failed", "lpac_exec_failed", "apdu_reply"):
                     raise
                 remaining = _clean_profiles(run_lpac(["profile", "list"]))
                 if any(row["iccid"] == data["iccid"] for row in remaining):
@@ -4712,7 +4956,12 @@ def _euicc_perform(data: dict[str, Any], progress_cb: Any = None,
                             raise
                         info["warning"] = "notification_report"
             info["notifications"] = _clean_notifications(run_lpac(["notification", "list"]))
-        info["aid"] = data.get("aid", "")
+        if explicit_aid:
+            info["aid"] = explicit_aid
+        elif effective_aid != _EUICC_ISDR:
+            info["aid"] = effective_aid
+        else:
+            info["aid"] = ""
         return info
 
 
@@ -4729,7 +4978,10 @@ def _euicc_direct_run(data: dict[str, Any]) -> dict[str, Any]:
         info = _euicc_perform(data)
         return {"ok": True, **info}
     except EuiccError as exc:
-        return {"ok": False, "error": exc.code}
+        out = {"ok": False, "error": exc.code}
+        if exc.diagnostic:
+            out["diagnostic"] = exc.diagnostic
+        return out
     except Exception:
         return {"ok": False, "error": "operation_failed"}
 
@@ -4961,7 +5213,8 @@ def _euicc_worker(key: str, data: dict[str, Any], control: dict[str, Any]) -> No
         _euicc_update_job(key, state="done", stage="done", preview=False, result=result)
     except EuiccError as exc:
         with contextlib.suppress(OSError):
-            _euicc_update_job(key, state="failed", stage="failed", preview=False, error=exc.code)
+            extra = {"diagnostic": exc.diagnostic} if exc.diagnostic else {}
+            _euicc_update_job(key, state="failed", stage="failed", preview=False, error=exc.code, **extra)
     except Exception:
         with contextlib.suppress(OSError):
             _euicc_update_job(key, state="failed", stage="failed", preview=False, error="operation_failed")

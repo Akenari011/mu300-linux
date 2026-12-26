@@ -116,14 +116,28 @@ function build_mu300_payloads(slot, snap) {
     let wds = snap.wds || {};
     let fw = snap.firmware || {};
 
-    let nr_carrier = null, lte_carrier = null, lte_ca = false;
+    let nr_carrier = null, nr_carriers = [], lte_carrier = null, lte_ca = false;
     for (let c in carriers) {
-        if (c.rat == 'NR' && !nr_carrier) nr_carrier = c;
-        else if (c.rat == 'LTE') {
+        if (c.rat == 'NR') {
+            push(nr_carriers, {
+                role: c.role ?? null,
+                band: c.band ?? null,
+                band_name: c.band_name ?? null,
+                arfcn: c.arfcn ?? null,
+                pci: c.pci ?? null,
+                bw_mhz: carrier_bw_mhz(c),
+                bandwidth: c.bandwidth ?? null,
+                freq_mhz: c.freq_mhz ?? null,
+                state: c.state ?? null
+            });
+            if (!nr_carrier || (c.role == 'PCC' && nr_carrier.role != 'PCC')) nr_carrier = c;
+        } else if (c.rat == 'LTE') {
             if (!lte_carrier) lte_carrier = c;
             else lte_ca = true;
         }
     }
+    let nr_ca_count = type(snap.nr_ca_count) == 'int' ? snap.nr_ca_count : (length(nr_carriers) > 0 ? length(nr_carriers) : null);
+    let nr_ca = (nr_ca_count != null && nr_ca_count >= 2) || length(nr_carriers) >= 2;
 
     let nr_cl = cl.nr || null;
     let lte_cl = cl.lte || null;
@@ -144,10 +158,30 @@ function build_mu300_payloads(slot, snap) {
             sinr: nr_sig?.sinr ?? nr_cl?.sinr ?? null,
             bw_mhz: carrier_bw_mhz(nr_carrier) ?? (phy.rat && match(phy.rat, /NR/) ? phy.bw_mhz : null),
             gnb: nr_full_cid != null ? int(nr_full_cid / 16384) : null,
-            cid: gci != null ? sprintf('%d', gci) : null
+            cid: gci != null ? sprintf('%d', gci) : null,
+            ca_count: nr_ca_count,
+            ca: nr_ca ? sprintf('%dCC', nr_ca_count ?? length(nr_carriers)) : '',
+            carriers: nr_carriers
         };
         if (!nr.band && !nr.arfcn && nr.rsrp == null) nr = null;
     }
+    let nr5g = {
+        state: serving.nr5g_state ?? null,
+        avail: serving.nr5g_avail ?? null,
+        dcnr_restricted: serving.dcnr_restricted ?? null,
+        rrc: snap.nr_rrc ?? null,
+        lte_rrc: snap.lte_rrc ?? null,
+        ca_count: nr_ca_count,
+        ca_summary: snap.ca_summary ?? null,
+        is_5ga: !!(nr && nr_ca),
+        nr_ca: !!(nr && nr_ca),
+        carriers: nr_carriers,
+        air_max_dl_mbps: wds.air_max_dl_mbps ?? null,
+        air_max_ul_mbps: wds.air_max_ul_mbps ?? null,
+        air_cur_dl_mbps: wds.air_cur_dl_mbps ?? null,
+        air_cur_ul_mbps: wds.air_cur_ul_mbps ?? null,
+        five_qi: wds.five_qi ?? null
+    };
 
     let lte = null;
     if (lte_carrier || lte_cl || lte_sig) {
@@ -191,7 +225,7 @@ function build_mu300_payloads(slot, snap) {
     let reg5g = { stat: nr ? stat : (serving.nr5g_avail == 'Some(1)' ? 1 : 0), tac: serving.nr_tac != null ? sprintf('%x', serving.nr_tac) : reg.tac, cid: serving.nr_cell_id != null ? sprintf('%x', serving.nr_cell_id) : reg.cid, act: nr ? act : null };
     let cfun = snap.cfun ?? 1;
 
-    let sig_obj = { ts, card: s_int, cfun, reg, reg5g, sig_src, sig, lte, nr };
+    let sig_obj = { ts, card: s_int, cfun, reg, reg5g, sig_src, sig, lte, nr, nr5g };
 
     let operator = (serving.operator || serving.plmn) ? { name: serving.operator ?? null, plmn: serving.plmn ?? null, act } : null;
     let qos = null;
@@ -225,7 +259,7 @@ function build_mu300_payloads(slot, snap) {
 
     let cell_obj = {
         ts, card: s_int, partial: 0, neigh_pending: 0,
-        cfun, reg, reg5g, operator, sig_src, sig, lte, nr, qos, neigh, ident
+        cfun, reg, reg5g, operator, sig_src, sig, lte, nr, nr5g, qos, neigh, ident
     };
 
     return { sig: sig_obj, cell: cell_obj, sim_state: snap.sim_state || 'unknown' };
