@@ -1,8 +1,10 @@
 #!/bin/sh
 # bixi thin adapter for /usr/libexec/unisoc-modem/action (mu300-dash-act).
-# Delegates hotspot/data switches to /run/bixi-owrt/bridge.sock via bixi-bridge-call.
+# Delegates hotspot/data/radio/modem-reset switches to /run/bixi-owrt/bridge.sock via bixi-bridge-call.
 export PATH="$PATH:/opt/mu300/bin:/usr/libexec/unisoc-modem:/usr/sbin:/sbin"
 BRIDGE_CALL=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+SLOT=${MU300_SIM_SLOT:-0}
+case "$SLOT" in 0|1) ;; *) SLOT=0 ;; esac
 
 ok()   { printf '{"ok":1,"op":"%s"}\n' "$1"; }
 fail() {
@@ -32,11 +34,20 @@ case "${1:-}:${2:-}" in
     wifi:off)
         call_bridge '{"action":"hotspot_set","on":false}' 20000 "wifi off"
         ;;
-    radio:on|radio:off)
-        fail "radio ${2}" "bixi container manages radio power via host dmail"
+    radio:on)
+        if call_bridge "{\"action\":\"radio_set\",\"slot\":$SLOT,\"on\":true}" 20000 "radio on"; then
+            ubus -t 3 call mu300.modem collect "{\"slot\":\"$SLOT\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+        fi
+        ;;
+    radio:off)
+        if call_bridge "{\"action\":\"radio_set\",\"slot\":$SLOT,\"on\":false}" 20000 "radio off"; then
+            ubus -t 3 call mu300.modem collect "{\"slot\":\"$SLOT\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+        fi
         ;;
     modem-reset:)
-        fail "modem-reset" "modem reset is not exposed inside the bixi container"
+        if call_bridge '{"action":"modem_reset"}' 25000 "modem-reset"; then
+            ubus -t 3 call mu300.modem collect "{\"slot\":\"$SLOT\",\"mode\":\"full\"}" >/dev/null 2>&1 || true
+        fi
         ;;
     reboot:|poweroff:)
         fail "$1" "container cannot reboot/poweroff the host device"
@@ -45,7 +56,7 @@ case "${1:-}:${2:-}" in
         fail "os ${2}" "dual-boot control is not applicable to containerized OpenWrt"
         ;;
     *)
-        echo "usage: $0 data up|down | wifi on|off" >&2
+        echo "usage: $0 data up|down | wifi on|off | radio on|off | modem-reset" >&2
         printf '{"ok":0,"error":"unknown op"}\n'
         exit 2
         ;;

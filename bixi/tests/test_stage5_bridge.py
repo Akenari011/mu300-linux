@@ -31,13 +31,14 @@ class Stage5Base(unittest.TestCase):
                      "HOTSPOT_IDLE_FILE", "HOTSPOT_CTL", "ACCEL_STATE_FILE", "BAND_LOCKS_FILE",
                      "QMI_MENU_BIN", "LPAC_BIN", "EUICC_LOCK_FILE", "EUICC_RUN_DIR",
                      "EUICC_TRUST_DIR", "HOTSPOT_SAVED_LEGACY", "WIRELESS_REGDOM_FILE",
-                     "OWRT_DEFAULT_FILE", "SYSTEMCTL_BIN", "ALLOWED_PEER_UIDS"):
+                     "OWRT_DEFAULT_FILE", "SYSTEMCTL_BIN", "ALLOWED_PEER_UIDS",
+                     "DMAIL_APN_FILE", "APN_STATE_FILE", "ALLOW_CONTROL"):
             old = getattr(b, name)
             self.addCleanup(setattr, b, name, old)
         b._band_caps_cache.clear()
         b._euicc_trust_cache.clear()
         self.addCleanup(b._euicc_trust_cache.clear)
-        for name in ("IW_BIN", "HOSTAPD_CLI_BIN", "_hotspot_iface", "_lpac_supports_qmi_qrtr", "_nft_run", "_run_cmd", "_find_bin", "read_hotspot_status", "hotspot_clients", "_is_external_power", "apply_owrt_guard_nft"):
+        for name in ("IW_BIN", "HOSTAPD_CLI_BIN", "BUSCTL_BIN", "_hotspot_iface", "_lpac_supports_qmi_qrtr", "_nft_run", "_run_cmd", "_find_bin", "read_hotspot_status", "hotspot_clients", "_is_external_power", "apply_owrt_guard_nft", "read_dmail_info"):
             self.addCleanup(setattr, b, name, getattr(b, name))
         b._lpac_cap_cache.clear()
         self.addCleanup(b._lpac_cap_cache.clear)
@@ -1429,6 +1430,130 @@ sys.exit(1)
         res_std = b.euicc_status(0)
         self.assertTrue(res_std["ok"])
         self.assertEqual(res_std["aid"], "")
+
+
+class Round9Stage5R8AuditFixes(Stage5Base):
+    def test_r8_overlay_permissions_and_apn_pin_radio_ims_contracts(self):
+        # 1. Verify all new r8 overlay scripts & static files permissions and shell syntax
+        for rel in (
+            "bixi/overlay/opt/mu300/bin/mu300-v50-sim",
+            "bixi/overlay/opt/mu300/bin/mu300-sim-radio",
+            "bixi/overlay/opt/mu300/bin/mu300-radio-allowed",
+            "bixi/overlay/usr/libexec/unisoc-modem/action",
+            "bixi/overlay/usr/libexec/unisoc-modem/product-form",
+        ):
+            p = REPO / rel
+            subprocess.run(["sh", "-n", str(p)], check=True)
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o755, rel)
+        for rel in (
+            "bixi/overlay/usr/libexec/unisoc-modem/apn",
+            "bixi/overlay/usr/libexec/unisoc-modem/roaming",
+            "bixi/overlay/usr/libexec/unisoc-modem/sim-pin",
+        ):
+            p = REPO / rel
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o755, rel)
+        for rel in (
+            "bixi/overlay/usr/share/luci/menu.d/luci-app-mu300.json",
+            "bixi/overlay/www/luci-static/resources/view/mu300/device.js",
+            "bixi/overlay/www/luci-static/resources/view/mu300/locks.js",
+            "bixi/overlay/www/luci-static/resources/view/mu300/settings.js",
+            "bixi/overlay/www/luci-static/resources/view/mu300/sms.js",
+        ):
+            p = REPO / rel
+            self.assertEqual(stat.S_IMODE(p.stat().st_mode), 0o644, rel)
+
+        # product-form and mu300-v50-sim return clean supported:false JSON
+        pf = json.loads(subprocess.check_output(["sh", str(REPO / "bixi/overlay/usr/libexec/unisoc-modem/product-form")], text=True))
+        self.assertEqual(pf, {"ok": 1, "supported": False})
+        v50 = json.loads(subprocess.check_output(["sh", str(REPO / "bixi/overlay/opt/mu300/bin/mu300-v50-sim"), "status"], text=True))
+        self.assertEqual(v50, {"ok": 1, "supported": False})
+        subprocess.run(["sh", str(REPO / "bixi/overlay/opt/mu300/bin/mu300-radio-allowed")], check=True)
+
+        # 2. Test APN CRUD + /etc/dmail/apn.toml atomic write + Data1.Reconnect trigger
+        b.ALLOW_CONTROL = True
+        b.DMAIL_APN_FILE = self.tmp / "etc/dmail/apn.toml"
+        b.APN_STATE_FILE = self.tmp / "var/lib/bixi-owrt/apn.json"
+        bus_calls = []
+        b._find_bin = lambda p: "/usr/bin/busctl"
+        b._run_cmd = lambda cmd, timeout=10.0: (bus_calls.append(list(cmd)) or (0, "", ""))
+        b.read_dmail_info = lambda force=False: {
+            "available": True,
+            "active_slot": 1,
+            "state": "registered",
+            "radio_powered": True,
+            "ims": "registered",
+            "pin_retries": 3,
+            "data_enabled": True,
+            "data_state": "connected",
+            "data_apn": "3gnet",
+            "data_address": "10.1.2.3",
+            "sim_states": [
+                {"slot": 0, "present": True, "active": False, "state": "ready"},
+                {"slot": 1, "present": True, "active": True, "state": "locked"},
+            ],
+        }
+
+        g0 = b.handle_request({"action": "apn_get"})
+        self.assertEqual(g0["ok"], 1)
+        self.assertEqual(g0["data_sim"], 1)
+        self.assertTrue(g0["connected"])
+        self.assertEqual(g0["current"]["apn"], "3gnet")
+
+        s1 = b.handle_request({"action": "apn_set", "op": "save", "payload": {
+            "name": "联通专用", "apn": "wonet", "pdptype": "IPV4V6",
+        }})
+        self.assertEqual(s1["ok"], 1)
+        new_id = s1["id"]
+
+        a1 = b.handle_request({"action": "apn_set", "op": "apply", "payload": {"id": new_id}})
+        self.assertEqual(a1["ok"], 1)
+        self.assertEqual(b.DMAIL_APN_FILE.read_text(encoding="utf-8"), 'apn = "wonet"\n')
+        self.assertTrue(any("Reconnect" in c for c in bus_calls), bus_calls)
+
+        auto1 = b.handle_request({"action": "apn_set", "op": "auto", "payload": {}})
+        self.assertEqual(auto1["ok"], 1)
+        self.assertFalse(b.DMAIL_APN_FILE.exists())
+
+        # 3. Test sim_radio_get, radio_set(slot), modem_reset, sim_pin_get & sim_pin_unlock
+        sr = b.handle_request({"action": "sim_radio_get"})
+        self.assertEqual(sr["ok"], 1)
+        self.assertEqual(sr["enabled"], [True, True])
+
+        bus_calls.clear()
+        rs = b.handle_request({"action": "radio_set", "slot": 1, "on": False})
+        self.assertTrue(rs["ok"])
+        self.assertTrue(any("SetRadioPower" in c and "false" in c for c in bus_calls))
+
+        bus_calls.clear()
+        mr = b.handle_request({"action": "modem_reset"})
+        self.assertTrue(mr["ok"])
+        self.assertTrue(any("Restart" in c for c in bus_calls))
+
+        p0 = b.handle_request({"action": "sim_pin_get", "slot": 0})
+        self.assertEqual(p0["ok"], 1)
+        self.assertEqual(p0["state"], "READY")
+
+        p1 = b.handle_request({"action": "sim_pin_get", "slot": 1})
+        self.assertEqual(p1["ok"], 1)
+        self.assertEqual(p1["state"], "SIM PIN")
+        self.assertEqual(p1["retries"]["pin"]["remaining"], 3)
+
+        bad_pin = b.handle_request({"action": "sim_pin_unlock", "slot": 1, "pin": "12ab"})
+        self.assertEqual(bad_pin["ok"], 0)
+        wrong_slot = b.handle_request({"action": "sim_pin_unlock", "slot": 0, "pin": "1234"})
+        self.assertEqual(wrong_slot["ok"], 0)
+
+        bus_calls.clear()
+        ok_pin = b.handle_request({"action": "sim_pin_unlock", "slot": 1, "pin": "1234"})
+        self.assertEqual(ok_pin["ok"], 1)
+        self.assertTrue(any("UnlockPin" in c and "1234" in c for c in bus_calls))
+
+        # 4. Test lock_get returns ims_managed + ims_state for VoLTE/VoNR UI
+        b.BAND_LOCKS_FILE = self.tmp / "band-locks.json"
+        b.QMI_MENU_BIN = "/bin/true"
+        lg = b.handle_request({"action": "lock_get", "slot": 1})
+        self.assertTrue(lg["ims_managed"])
+        self.assertEqual(lg["ims_state"], "registered")
 
 
 if __name__ == "__main__":

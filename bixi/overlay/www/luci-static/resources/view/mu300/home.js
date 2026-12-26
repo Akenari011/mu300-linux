@@ -338,8 +338,6 @@ return view.extend({
     <button class="mud-btn" id="mud-btn-radio">蜂窝射频</button>
     <button class="mud-btn" id="mud-btn-wifi">Wi-Fi 热点</button>
     <button class="mud-btn warn" id="mud-btn-modem">重启调制解调器</button>
-    <button class="mud-btn warn" id="mud-btn-reboot">关机或重启</button>
-    <button class="mud-btn warn" id="mud-btn-android">切换到 Android</button>
   </div>
 </div>
 <div class="mud-sec">
@@ -800,8 +798,7 @@ return view.extend({
 		}
 		M.set('model', i.model || '--');
 		M.set('fwos', i.fw || '--');
-		M.set('modem', (i.modem && i.modem.alive ? '在线' : '无应答') + (i.modem && i.modem.atd ? '' : ' · AT 适配器不可用'));
-		var androidBtn = M.v('btn-android');
+		M.set('modem', (i.modem && i.modem.alive ? '在线' : '无应答') + (i.modem && i.modem.atd ? '' : ' · QMI 桥接未连接'));
 		var boot = i.boot || {}, notice = M.v('boot-notice'), setDefault = M.v('btn-default');
 		if (notice) {
 			notice.hidden = boot.temporary !== true;
@@ -811,7 +808,6 @@ return view.extend({
 			setDefault.disabled = !boot.can_set_default || !!this._quickPending;
 			setDefault.title = boot.can_set_default ? '' : M.translate('当前启动镜像不支持设置默认启动');
 		}
-		if (androidBtn) androidBtn.style.display = i.capabilities && i.capabilities.dualboot ? '' : 'none';
 
 		var b;
 		b = M.v('btn-data'); b.className = 'mud-btn' + (w.up ? ' on' : ''); b.textContent = '数据连接';

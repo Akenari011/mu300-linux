@@ -86,6 +86,8 @@ IW_BIN = os.environ.get("BIXI_IW_BIN", "/usr/sbin/iw")
 DMAILCTL_BIN = os.environ.get("BIXI_DMAILCTL", "/usr/bin/dmailctl")
 BUSCTL_BIN = os.environ.get("BIXI_BUSCTL", "/usr/bin/busctl")
 DMAIL_DB = Path(os.environ.get("BIXI_DMAIL_DB", "/var/lib/dmail/messages.db"))
+DMAIL_APN_FILE = Path(os.environ.get("BIXI_DMAIL_APN_FILE", "/etc/dmail/apn.toml"))
+APN_STATE_FILE = Path(os.environ.get("BIXI_APN_STATE_FILE", "/var/lib/bixi-owrt/apn.json"))
 IDENT_SIDECAR = Path(os.environ.get("BIXI_IDENT_FILE", "/run/bixi-owrt/ident.json"))
 SYS_NET_DIR = Path(os.environ.get("BIXI_SYS_NET_DIR", "/sys/class/net"))
 ALLOW_CONTROL = os.environ.get("BIXI_ALLOW_CONTROL", "1") != "0"
@@ -657,6 +659,8 @@ def read_dmail_info(force: bool = False) -> dict[str, Any]:
         "plmn": None,
         "number": None,
         "attached": None,
+        "ims": None,
+        "pin_retries": None,
         "radio_powered": None,
         "data_enabled": None,
         "data_state": None,
@@ -687,6 +691,10 @@ def read_dmail_info(force: bool = False) -> dict[str, Any]:
         att = _busctl_get_prop("org.dmail.Modem1", "Attached")
         if isinstance(att, bool):
             data["attached"] = att
+        data["ims"] = _clean_str(_busctl_get_prop("org.dmail.Modem1", "Ims"))
+        pr = _busctl_get_prop("org.dmail.Modem1", "PinRetries")
+        if isinstance(pr, int) and not isinstance(pr, bool) and 0 <= pr <= 32:
+            data["pin_retries"] = pr
         rp = _busctl_get_prop("org.dmail.Modem1", "RadioPowered")
         if isinstance(rp, bool):
             data["radio_powered"] = rp
@@ -2772,6 +2780,7 @@ def lock_get(slot: int) -> dict[str, Any]:
     caps = _read_band_caps(slot)
     entry = _band_lock_entry(slot)
     auto_apply = 1 if entry.get("auto_apply", True) else 0
+    dm = read_dmail_info()
     return {
         "ok": True,
         "ts": int(time.time()),
@@ -2784,6 +2793,8 @@ def lock_get(slot: int) -> dict[str, Any]:
         "cells": cells,
         "write_caps": dict(caps),
         "caps": dict(caps),
+        "ims_managed": True,
+        "ims_state": dm.get("ims") if dm.get("active_slot") in (None, slot) else None,
         "volte": None,
         "vonr": None,
     }
@@ -4224,9 +4235,11 @@ def usb_role_set(role: Any) -> dict[str, Any]:
         return {"ok": False, "error": "usb_role verify failed", "role": actual}
 
 
-def radio_set(on: Any) -> dict[str, Any]:
+def radio_set(on: Any, slot: Any = None) -> dict[str, Any]:
     if not isinstance(on, bool):
         return {"ok": False, "error": "on must be boolean"}
+    if slot is not None and _parse_slot(slot) is None:
+        return {"ok": False, "error": "slot must be 0 or 1"}
     busctl = _find_bin(BUSCTL_BIN)
     if not busctl:
         return {"ok": False, "error": "busctl not available"}
@@ -4239,6 +4252,311 @@ def radio_set(on: Any) -> dict[str, Any]:
         return {"ok": False, "error": _last_line(err or out, f"radio set failed (exit {rc})")}
     _invalidate_status_caches()
     return {"ok": True, "enabled": on}
+
+
+def sim_radio_get() -> dict[str, Any]:
+    dm = read_dmail_info()
+    powered = dm.get("radio_powered")
+    on = True if powered is None else bool(powered)
+    return {
+        "ok": 1,
+        "enabled": [on, on],
+        "supported": [True, True],
+        "dsds_supported": False,
+        "dsds_enabled": True,
+    }
+
+
+def modem_reset() -> dict[str, Any]:
+    busctl = _find_bin(BUSCTL_BIN)
+    if not busctl:
+        return {"ok": False, "error": "busctl not available"}
+    rc, out, err = _run_cmd(
+        [busctl, "call", DMAIL_BUS_NAME, DMAIL_BUS_PATH, "org.dmail.Modem1", "Restart"],
+        timeout=25.0,
+    )
+    if rc != 0:
+        return {"ok": False, "error": _last_line(err or out, f"modem restart failed (exit {rc})")}
+    _invalidate_status_caches()
+    return {"ok": True}
+
+
+def sim_pin_get(slot: int) -> dict[str, Any]:
+    dm = read_dmail_info()
+    by_slot = {s["slot"]: s for s in dm.get("sim_states", [])}
+    st = str((by_slot.get(slot) or {}).get("state") or _last_reg_state.get(slot) or "").lower()
+    if not st and slot == (dm.get("active_slot") if dm.get("active_slot") in (0, 1) else 0):
+        st = str(dm.get("state") or "").lower()
+    retries: dict[str, Any] = {}
+    pr = dm.get("pin_retries")
+    if isinstance(pr, int) and pr > 0 and dm.get("active_slot") in (None, slot):
+        retries["pin"] = {"remaining": pr}
+    if st in ("absent", "no-sim", "no_sim"):
+        return {"ok": 0, "error": "未检测到 SIM 卡"}
+    if st == "locked":
+        return {"ok": 1, "state": "SIM PIN", "enabled": True, "retries": retries}
+    if st in ("ready", "registered", "searching", "starting") or dm.get("available"):
+        return {"ok": 1, "state": "READY", "enabled": None, "retries": retries}
+    return {"ok": 0, "error": "调制解调器暂未返回 SIM 卡状态"}
+
+
+def sim_pin_unlock(slot: int, pin: Any) -> dict[str, Any]:
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{4,8}", pin):
+        return {"ok": 0, "error": "PIN 应为 4–8 位数字"}
+    dm = read_dmail_info(force=True)
+    if dm.get("active_slot") not in (None, slot):
+        return {"ok": 0, "error": "请先将该卡设为当前上网卡后再执行 PIN 解锁"}
+    busctl = _find_bin(BUSCTL_BIN)
+    if not busctl:
+        return {"ok": 0, "error": "busctl not available"}
+    rc, out, err = _run_cmd(
+        [busctl, "call", DMAIL_BUS_NAME, DMAIL_BUS_PATH, "org.dmail.Modem1", "UnlockPin", "s", pin],
+        timeout=CMD_TIMEOUT_SEC,
+    )
+    if rc != 0:
+        return {"ok": 0, "error": _last_line(err or out, "PIN 解锁失败")}
+    _invalidate_status_caches()
+    return {"ok": 1}
+
+
+_APN_NAME_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+_APN_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+_APN_Lock = threading.Lock()
+
+
+def _read_dmail_apn_override() -> str | None:
+    try:
+        if not DMAIL_APN_FILE.is_file():
+            return None
+        text = DMAIL_APN_FILE.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = re.search(r'^\s*apn\s*=\s*"([^"]*)"\s*$', text, re.M)
+    return m.group(1).strip() if m else None
+
+
+def _write_dmail_apn_override(apn_val: str | None) -> bool:
+    try:
+        if not apn_val:
+            DMAIL_APN_FILE.unlink(missing_ok=True)
+            return True
+        DMAIL_APN_FILE.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        tmp = DMAIL_APN_FILE.with_name(DMAIL_APN_FILE.name + ".tmp")
+        tmp.write_text(f'apn = "{apn_val}"\n', encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, DMAIL_APN_FILE)
+        return True
+    except OSError:
+        return False
+
+
+def _reconnect_dmail_data() -> None:
+    busctl = _find_bin(BUSCTL_BIN)
+    if not busctl:
+        return
+    dm = read_dmail_info(force=True)
+    if dm.get("data_enabled"):
+        _run_cmd(
+            [busctl, "call", DMAIL_BUS_NAME, DMAIL_BUS_PATH, "org.dmail.Data1", "Reconnect"],
+            timeout=CMD_TIMEOUT_SEC,
+        )
+    _invalidate_status_caches()
+
+
+def _default_apn_profiles() -> list[dict[str, Any]]:
+    return [
+        {"id": "automatic", "name": "SIM default", "apn": "", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": False},
+        {"id": "cmnet", "name": "中国移动 (CMNET)", "apn": "cmnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": False},
+        {"id": "unicom_3gnet", "name": "中国联通 (3GNET)", "apn": "3gnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": False},
+        {"id": "ctnet", "name": "中国电信 (CTNET)", "apn": "ctnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": False},
+        {"id": "cbnet", "name": "中国广电 (CBNET)", "apn": "cbnet", "pdptype": "IPV4V6", "roaming": "IPV4V6", "auth": "none", "username": "", "attach": "0", "has_password": False},
+    ]
+
+
+def _load_apn_store() -> dict[str, Any]:
+    raw = _read_json_file(APN_STATE_FILE)
+    if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
+        return {"profiles": _default_apn_profiles(), "selected_id": "automatic", "remembered": False}
+    profiles = [dict(p) for p in raw["profiles"] if isinstance(p, dict) and _APN_ID_RE.fullmatch(str(p.get("id", "")))]
+    if not any(p.get("id") == "automatic" for p in profiles):
+        profiles.insert(0, _default_apn_profiles()[0])
+    return {
+        "profiles": profiles[:32],
+        "selected_id": str(raw.get("selected_id") or "automatic"),
+        "remembered": bool(raw.get("remembered", False)),
+    }
+
+
+def _save_apn_store(store: dict[str, Any]) -> bool:
+    try:
+        _write_json_file(APN_STATE_FILE, store)
+        return True
+    except OSError:
+        return False
+
+
+def _auto_apn_for_plmn(plmn: str | None) -> str:
+    p = (plmn or "").strip()
+    if p in ("46000", "46002", "46004", "46007", "46008"):
+        return "cmnet"
+    if p in ("46001", "46006", "46009", "46030"):
+        return "3gnet"
+    if p in ("46003", "46005", "46011", "46012"):
+        return "ctnet"
+    if p == "46015":
+        return "cbnet"
+    return ""
+
+
+def apn_get() -> dict[str, Any]:
+    with _APN_Lock:
+        store = _load_apn_store()
+    dm = read_dmail_info()
+    slot = dm.get("active_slot") if dm.get("active_slot") in (0, 1) else 0
+    override_apn = _read_dmail_apn_override()
+    live_apn = dm.get("data_apn") or ""
+    sel_id = store["selected_id"]
+    if override_apn is not None:
+        matched = next((p for p in store["profiles"] if (p.get("apn") or "").lower() == override_apn.lower()), None)
+        if matched:
+            sel_id = matched["id"]
+    cur_prof = next((p for p in store["profiles"] if p["id"] == sel_id), store["profiles"][0])
+    shown_apn = override_apn if override_apn is not None else (cur_prof.get("apn") or live_apn or "")
+    data_state = str(dm.get("data_state") or "").lower()
+    connected = bool(dm.get("data_enabled") and (data_state == "connected" or bool(dm.get("data_address"))))
+    connecting = bool(dm.get("data_enabled") and data_state == "connecting")
+    profiles_out = []
+    for p in store["profiles"]:
+        row = {
+            "id": p["id"],
+            "name": p.get("name") or p["id"],
+            "apn": p.get("apn") or "",
+            "pdptype": p.get("pdptype") or "IPV4V6",
+            "roaming": p.get("roaming") or p.get("pdptype") or "IPV4V6",
+            "auth": p.get("auth") or "none",
+            "username": p.get("username") or "",
+            "attach": "1" if str(p.get("attach")) == "1" else "0",
+            "has_password": bool(p.get("password")),
+            "current": p["id"] == cur_prof["id"],
+        }
+        profiles_out.append(row)
+    return {
+        "ok": 1,
+        "data_sim": slot,
+        "connected": connected,
+        "connecting": connecting,
+        "remembered": bool(store.get("remembered")),
+        "current": {
+            "apn": shown_apn,
+            "pdptype": cur_prof.get("pdptype") or "IPV4V6",
+        },
+        "profiles": profiles_out,
+    }
+
+
+def apn_set(op: Any, payload: Any) -> dict[str, Any]:
+    act = str(op or "").strip()
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except json.JSONDecodeError:
+            return {"ok": 0, "error": "apn_invalid"}
+    if not isinstance(payload, dict):
+        return {"ok": 0, "error": "apn_invalid"}
+
+    with _APN_Lock:
+        store = _load_apn_store()
+        profiles = store["profiles"]
+
+        if act == "save":
+            name = str(payload.get("name") or "").strip()
+            apn_val = str(payload.get("apn") or "").strip()
+            pdp = str(payload.get("pdptype") or "IPV4V6")
+            roam = str(payload.get("roaming") or pdp)
+            auth = str(payload.get("auth") or "none")
+            user = str(payload.get("username") or "")
+            attach = "1" if str(payload.get("attach") or "0") == "1" else "0"
+            if (not name or len(name) > 64 or any(ord(c) < 32 for c in name) or
+                    len(apn_val) > 100 or (apn_val and (not _APN_NAME_RE.fullmatch(apn_val) or any(len(lbl) > 63 for lbl in apn_val.split(".")))) or
+                    pdp not in ("IP", "IPV6", "IPV4V6") or roam not in ("IP", "IPV6", "IPV4V6") or
+                    auth not in ("none", "pap", "chap", "papchap") or len(user) > 64):
+                return {"ok": 0, "error": "apn_invalid"}
+            pid = str(payload.get("id") or "").strip()
+            existing = next((p for p in profiles if p["id"] == pid), None) if pid else None
+            if pid and existing is None:
+                return {"ok": 0, "error": "apn_missing"}
+            if any(p["id"] != pid and (p.get("apn") or "").lower() == apn_val.lower() and (p.get("pdptype") or "IPV4V6") == pdp for p in profiles):
+                return {"ok": 0, "error": "apn_duplicate"}
+            if existing is None:
+                if len(profiles) >= 32:
+                    return {"ok": 0, "error": "apn_limit"}
+                base_id = re.sub(r"[^A-Za-z0-9_]", "_", apn_val or "apn")[:24].strip("_") or "apn"
+                pid = base_id
+                idx = 2
+                while any(p["id"] == pid for p in profiles):
+                    pid = f"{base_id}_{idx}"
+                    idx += 1
+                entry: dict[str, Any] = {"id": pid}
+                profiles.append(entry)
+            else:
+                entry = existing
+            pwd = payload.get("password") if "password" in payload else entry.get("password", "")
+            if not isinstance(pwd, str) or len(pwd) > 64:
+                return {"ok": 0, "error": "apn_invalid"}
+            entry.update(name=name, apn=apn_val, pdptype=pdp, roaming=roam, auth=auth, username=user, password=pwd, attach=attach)
+            if not _save_apn_store(store):
+                return {"ok": 0, "error": "apn_storage"}
+            if store["selected_id"] == pid:
+                _write_dmail_apn_override(apn_val or None)
+            return {"ok": 1, "id": pid}
+
+        if act == "delete":
+            pid = str(payload.get("id") or "").strip()
+            if not pid or pid == "automatic":
+                return {"ok": 0, "error": "apn_current"}
+            if store["selected_id"] == pid:
+                return {"ok": 0, "error": "apn_current"}
+            before = len(profiles)
+            store["profiles"] = [p for p in profiles if p["id"] != pid]
+            if len(store["profiles"]) == before:
+                return {"ok": 0, "error": "apn_missing"}
+            if not _save_apn_store(store):
+                return {"ok": 0, "error": "apn_storage"}
+            return {"ok": 1}
+
+        if act == "apply":
+            pid = str(payload.get("id") or "").strip()
+            target = next((p for p in profiles if p["id"] == pid), None)
+            if target is None:
+                return {"ok": 0, "error": "apn_missing"}
+            store["selected_id"] = pid
+            store["remembered"] = bool(payload.get("remember", True))
+            if not _save_apn_store(store):
+                return {"ok": 0, "error": "apn_storage"}
+            if not _write_dmail_apn_override(target.get("apn") or None):
+                return {"ok": 0, "saved": True, "error": "apn_reload"}
+            _reconnect_dmail_data()
+            return {"ok": 1}
+
+        if act == "auto":
+            dm = read_dmail_info()
+            slot = dm.get("active_slot") if dm.get("active_slot") in (0, 1) else 0
+            plmn = dm.get("plmn")
+            if not plmn:
+                by_slot = {s["slot"]: s for s in dm.get("sim_states", [])}
+                plmn = (by_slot.get(slot) or {}).get("plmn")
+            auto_apn = _auto_apn_for_plmn(plmn)
+            matched = next((p for p in profiles if (p.get("apn") or "").lower() == auto_apn.lower()), None)
+            store["selected_id"] = matched["id"] if matched else "automatic"
+            store["remembered"] = False
+            if not _save_apn_store(store):
+                return {"ok": 0, "error": "apn_storage"}
+            if not _write_dmail_apn_override(auto_apn or None):
+                return {"ok": 0, "saved": True, "error": "apn_reload"}
+            _reconnect_dmail_data()
+            return {"ok": 1, "apn": auto_apn}
+
+    return {"ok": 0, "error": "apn_invalid"}
 
 
 def _replay_persisted_state() -> None:
@@ -5389,13 +5707,23 @@ def handle_request(req: Any) -> dict[str, Any]:
         return lock_get(slot)
     if action == "nfc_get":
         return nfc_get()
+    if action == "sim_radio_get":
+        return sim_radio_get()
+    if action == "apn_get":
+        return apn_get()
+    if action == "sim_pin_get":
+        slot = _parse_slot(req.get("slot", 0))
+        if slot is None:
+            return {"ok": 0, "error": "slot must be 0 or 1"}
+        return sim_pin_get(slot)
 
     # Allowlisted control actions
     if action in (
         "sms_send", "sms_delete", "hotspot_set", "hotspot_config_set", "data_set",
         "data_sim_set", "lock_set", "nfc_set", "hotspot_kick", "ttl_set",
         "netperf_set", "cpu_apply", "cpu_forget", "cpu_cores_apply",
-        "usb_role_set", "radio_set", "accel_set", "hotspot_idle_set", "plmn_set",
+        "usb_role_set", "radio_set", "modem_reset", "sim_pin_unlock", "apn_set",
+        "accel_set", "hotspot_idle_set", "plmn_set",
         "euicc_download", "euicc_profile", "euicc_notifications",
         "euicc_job_start", "euicc_job_answer", "euicc_job_cancel",
     ):
@@ -5455,7 +5783,19 @@ def handle_request(req: Any) -> dict[str, Any]:
         if action == "usb_role_set":
             return usb_role_set(req.get("role"))
         if action == "radio_set":
-            return radio_set(req.get("on"))
+            on = _parse_bool(req.get("on"))
+            if on is None:
+                return {"ok": False, "error": "on must be boolean"}
+            return radio_set(on, req.get("slot"))
+        if action == "modem_reset":
+            return modem_reset()
+        if action == "sim_pin_unlock":
+            slot = _parse_slot(req.get("slot", 0))
+            if slot is None:
+                return {"ok": 0, "error": "slot must be 0 or 1"}
+            return sim_pin_unlock(slot, req.get("pin"))
+        if action == "apn_set":
+            return apn_set(req.get("op"), req.get("payload"))
         if action == "accel_set":
             return accel_set(req.get("enabled"), req.get("flow_offload"), req.get("irq_rps"), req.get("mihomo_bigcore"))
         if action == "hotspot_idle_set":

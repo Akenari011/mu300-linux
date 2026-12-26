@@ -13,7 +13,7 @@ mkdir -p /tmp /var/run/ubus /var/lock /var/state \
     /etc/mu300/sms/msg /etc/mu300/sms/sim1/msg /etc/unisoc-modem/forward
 chmod 1777 /tmp
 chown ubus:ubus /var/run/ubus 2>/dev/null || true
-rm -f /var/run/ubus/ubus.sock
+rm -f /var/run/ubus/ubus.sock /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 ln -sf /run/bixi-hotspot/dnsmasq.leases /tmp/dhcp.leases
 
 STOP=0

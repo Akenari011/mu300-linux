@@ -249,10 +249,17 @@ chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/bixi-sms" \
     "$MACHINE_DIR/usr/libexec/bixi-usb-role" \
     "$MACHINE_DIR/etc/init.d/bixi-modemd" \
+    "$MACHINE_DIR/opt/mu300/bin/mu300-v50-sim" \
+    "$MACHINE_DIR/opt/mu300/bin/mu300-sim-radio" \
+    "$MACHINE_DIR/opt/mu300/bin/mu300-radio-allowed" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/action" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/apn" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/data-sim" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/lock" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/nfc" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/product-form" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/roaming" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/sim-pin" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/ttl" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/network-performance" \
@@ -268,13 +275,18 @@ chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/traffic-alert.uc" \
     "$MACHINE_DIR/usr/share/rpcd/ucode/bixi_system.uc" \
+    "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-mu300.json" \
     "$MACHINE_DIR/usr/share/luci/menu.d/luci-app-bixi-wifi.json" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/luci-app-bixi-wifi.json" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/unisoc-network-performance.json" \
     "$MACHINE_DIR/www/luci-static/resources/mu300/network-performance.js" \
     "$MACHINE_DIR/www/luci-static/resources/mu300/flow-offload.js" \
     "$MACHINE_DIR/www/luci-static/resources/view/mu300/bixi_wifi.js" \
+    "$MACHINE_DIR/www/luci-static/resources/view/mu300/device.js" \
     "$MACHINE_DIR/www/luci-static/resources/view/mu300/home.js" \
+    "$MACHINE_DIR/www/luci-static/resources/view/mu300/locks.js" \
+    "$MACHINE_DIR/www/luci-static/resources/view/mu300/settings.js" \
+    "$MACHINE_DIR/www/luci-static/resources/view/mu300/sms.js" \
     "$MACHINE_DIR/www/luci-static/resources/view/mu300/euicc.js" \
     "$MACHINE_DIR/usr/share/luci/menu.d/unisoc-euicc.json" \
     "$MACHINE_DIR/usr/share/rpcd/acl.d/unisoc-euicc.json" \
@@ -337,7 +349,30 @@ systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
         uci set system.@system[0].hostname="bixi-openwrt"
         uci commit system
     fi
-    rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
+    # Trim stock LuCI menus whose bare-metal daemons (netifd/firewall/procd-init) are intentionally disabled in container mode.
+    if [ -d /usr/share/luci/menu.d ]; then
+        cat > /usr/share/luci/menu.d/luci-mod-network.json <<JSON
+{
+  "admin/network": {
+    "title": "Network",
+    "order": 40,
+    "action": { "type": "firstchild" }
+  }
+}
+JSON
+        rm -f /usr/share/luci/menu.d/luci-app-firewall.json 2>/dev/null || true
+        if [ -f /usr/share/luci/menu.d/luci-mod-system.json ] && command -v ucode >/dev/null 2>&1; then
+            ucode -e '\''
+                import * as fs from "fs";
+                let p = "/usr/share/luci/menu.d/luci-mod-system.json";
+                let d = json(fs.readfile(p) || "{}");
+                for (let k in ["admin/system/reboot", "admin/system/startup", "admin/system/mounts", "admin/system/leds"])
+                    delete d[k];
+                fs.writefile(p, sprintf("%.2J\n", d));
+            '\'' 2>/dev/null || true
+        fi
+    fi
+    rm -f /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 '
 
 # Validate key container assets.

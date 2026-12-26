@@ -1263,12 +1263,44 @@ function testEuiccAndSyntax() {
   console.log(`  [PASS] Suite 4: euicc.js errorText/i18n + node --check (${jsFiles.length} JS files)`);
 }
 
+function testStage5R8Cleanups() {
+  const menuJson = JSON.parse(fs.readFileSync(path.join(REPO, 'bixi/overlay/usr/share/luci/menu.d/luci-app-mu300.json'), 'utf8'));
+  assert.equal(menuJson['admin/modem/at'], undefined, 'AT terminal route must be removed in container mode');
+  assert.equal(menuJson['admin/system/android'], undefined, 'Android dualboot route must be removed in container mode');
+  assert.ok(menuJson['admin/modem/apn'], 'APN route must remain enabled with dmail backend');
+
+  const homeSrc = fs.readFileSync(path.join(REPO, 'bixi/overlay/www/luci-static/resources/view/mu300/home.js'), 'utf8');
+  assert.ok(!homeSrc.includes('mud-btn-reboot'), 'home.js must not expose dead container reboot button');
+  assert.ok(!homeSrc.includes('mud-btn-android'), 'home.js must not expose dead dualboot button');
+  assert.ok(!homeSrc.includes('AT 适配器不可用'), 'home.js must use QMI bridge wording');
+
+  const devSrc = fs.readFileSync(path.join(REPO, 'bixi/overlay/www/luci-static/resources/view/mu300/device.js'), 'utf8');
+  assert.ok(!devSrc.includes('mu300.buttons'), 'device.js must not mount Unisoc physical buttons card');
+  assert.ok(!devSrc.includes('mu300.wifi-sleep'), 'device.js must not mount broken Unisoc wifi-sleep card');
+  assert.ok(!devSrc.includes('mud-usb-mode-btns'), 'device.js must not render Unisoc USB gadget protocol card');
+  assert.ok(devSrc.includes('mu300.network-performance') && devSrc.includes('mu300.nfc'), 'device.js must keep 5G-A accel + NFC + USB role');
+
+  const locksSrc = fs.readFileSync(path.join(REPO, 'bixi/overlay/www/luci-static/resources/view/mu300/locks.js'), 'utf8');
+  assert.ok(locksSrc.includes('l.ims_managed'), 'locks.js must render host dmail IMS state');
+  assert.ok(!locksSrc.includes('F50 的 NR 频段'), 'locks.js must not contain Unisoc F50 wording');
+
+  const settingsSrc = fs.readFileSync(path.join(REPO, 'bixi/overlay/www/luci-static/resources/view/mu300/settings.js'), 'utf8');
+  assert.ok(!settingsSrc.includes('紫光'), 'settings.js must not contain Unisoc branding');
+  assert.ok(!settingsSrc.includes('tty_device'), 'settings.js must not expose dead AT serial device fields');
+
+  const smsSrc = fs.readFileSync(path.join(REPO, 'bixi/overlay/www/luci-static/resources/view/mu300/sms.js'), 'utf8');
+  assert.ok(!smsSrc.includes('AT+CMGS') && !smsSrc.includes('AT+CMGL'), 'sms.js must use QMI WMS wording');
+
+  console.log('  [PASS] Suite 5: Stage 5 r8 overlay cleanups (menu, home, device, locks, settings, sms)');
+}
+
 (async () => {
   console.log('Running LuCI DOM & syntax test suite...');
   await testBixiWifi();
   await testDeviceAccel();
   await testHome5GA();
   testEuiccAndSyntax();
+  testStage5R8Cleanups();
   console.log('ALL LUCI DOM TESTS PASSED!');
 })().catch((err) => {
   console.error('TEST FAILURE:', err);
