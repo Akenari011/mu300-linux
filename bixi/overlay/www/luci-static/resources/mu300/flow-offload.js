@@ -111,7 +111,7 @@ return baseclass.extend({mount:function(root) {
  const spinner=node('i',null,'mud-spin'), current=node('span','正在读取…');
  result.append(spinner,current);
 
- section.append(head,devicesNote,banner,irqItem.wrap,bigcoreItem.wrap,flowItem.wrap,result);
+ section.append(head,devicesNote,irqItem.wrap,bigcoreItem.wrap,banner,flowItem.wrap,result);
  root.append(section);
 
  let state=null,busy=false,disposed=false,accelMode=true;
@@ -153,7 +153,7 @@ return baseclass.extend({mount:function(root) {
 
   // Status badge
   if(flowPaused) {
-   badge.textContent=t('mihomo 避让暂停中');
+   badge.textContent=t('多核加速可用 · 流卸载避让暂停');
   } else if(flowActive) {
    badge.textContent=t('转发加速运行中');
   } else if(accelMode && (irqOn || bigOn)) {
@@ -163,19 +163,19 @@ return baseclass.extend({mount:function(root) {
   }
 
   const devs=Array.isArray(value.flow_devices) && value.flow_devices.length ? value.flow_devices.join(' · ') : 'rmnet_data0 · rmnet_data1 · wlan0';
-  devicesNote.textContent='加速接口：'+devs+(accelMode?'':' '+t('（降级模式：仅显示基础软件流量卸载）'));
+  devicesNote.textContent='加速接口：'+devs+(accelMode?'（前两项可随时与代理同开提速）':' '+t('（降级模式：仅显示基础软件流量卸载）'));
 
-  // Mihomo avoidance banner
+  // Mihomo avoidance banner (placed directly above flow offload item)
   if(flowPaused) {
    banner.hidden=false;
    banner.style.borderColor='#d99b26';
    banner.style.background='rgba(217,155,38,0.14)';
-   banner.textContent=t('检测到 mihomo 进程 / Meta TUN 接口，已自动暂停 bixi_accel 流量卸载以防绕过代理；代理退出后自动恢复。');
+   banner.textContent=t('检测到 mihomo 进程 / Meta TUN 接口：上方「中断分流」与「超大核绑定」正常加速代理；仅下方 bixi_accel 软件流量卸载自动暂停以防绕过代理（代理退出后自动恢复）。');
   } else if(mihomoOn || metaOn) {
    banner.hidden=false;
    banner.style.borderColor='var(--hairline,var(--border,#888))';
    banner.style.background='rgba(127,127,127,0.08)';
-   banner.textContent=t('当前检测到代理运行中；如开启软件流量卸载，将自动保持避让。');
+   banner.textContent=t('当前代理运行中：上方「Oryon 中断分流」与「mihomo 超大核绑定」可正常开启为代理加速；仅下方「软件流量卸载」开启后会自动避让代理。');
   } else {
    banner.hidden=true;
    banner.textContent='';

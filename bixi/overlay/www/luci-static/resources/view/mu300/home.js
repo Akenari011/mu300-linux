@@ -198,6 +198,15 @@ return view.extend({
 
 	html: function() {
 		return `
+<style>
+@media(max-width:680px){
+  .mud-hero-l{flex:1 1 100%}
+  .mud-hero-r{flex:1 1 100%;width:100%;flex-direction:row;flex-wrap:wrap;align-items:baseline;justify-content:space-between;text-align:left;padding-top:10px;margin-top:2px;border-top:1px dashed color-mix(in oklab,var(--hairline,var(--border,#ddd)) 45%,transparent)}
+  .mud-hero-r .mud-chips{justify-content:flex-start}
+  .mud-kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .mud-kpis>:last-child:nth-child(odd){grid-column:1/-1}
+}
+</style>
 <div class="mud-card mud-hero">
   <div class="mud-hero-l">
     <div class="mud-hero-meta" style="font-size:.78rem;color:var(--text-muted,var(--text-light,#777))">
@@ -386,6 +395,13 @@ return view.extend({
 				if (self._disposed || !root.isConnected) return;
 				if (op === 'wifi' && r.ok == null) {
 					M.toast('热点连接可能已中断，请重新连接后确认状态', {type:'info'}); return;
+				}
+				if (op === 'wifi' && !r.ok && r.error && String(r.error).indexOf('无线热点') >= 0) {
+					M.toast(r.error, { type: 'error' });
+					if (typeof location !== 'undefined' && typeof L.url === 'function') {
+						setTimeout(function() { location.href = L.url('admin', 'network', 'bixi_wifi'); }, 1100);
+					}
+					return;
 				}
 				M.toast(r.ok ? (r.pending ? '热点配置已保存，正在应用' : ((r.started ? '已后台执行：' : '已执行：') + (r.op || op))) : ('失败：' + (r.error || '未知错误')),
 					{ type: r.ok ? 'success' : 'error' });
@@ -619,6 +635,7 @@ return view.extend({
 				var segs = [prefix + bandTxt];
 				if (item.bw_mhz != null) segs.push(item.bw_mhz + ' MHz');
 				else if (item.bandwidth) segs.push(String(item.bandwidth));
+				if (item.freq_mhz != null && isFinite(Number(item.freq_mhz))) segs.push(Number(item.freq_mhz).toFixed(1) + ' MHz');
 				if (item.pci != null) segs.push('PCI ' + item.pci);
 				if (item.arfcn != null) segs.push('ARFCN ' + item.arfcn);
 				cl.push(segs.join(' · '));

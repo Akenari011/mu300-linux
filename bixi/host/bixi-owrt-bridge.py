@@ -1463,6 +1463,11 @@ def read_hotspot_status() -> dict[str, Any]:
             for k in ("channel", "country", "ssid", "hidden", "iface", "width"):
                 if data.get(k) is None and conf.get(k) is not None:
                     data[k] = conf[k]
+            saved_now = _load_saved_hotspot_config()
+            if not saved_now.get("ssid") or (saved_now.get("security", "wpa2") != "open" and len(str(saved_now.get("password", ""))) < 8):
+                cap = _capture_hotspot_config()
+                if cap and cap.get("ssid"):
+                    _save_hotspot_config(cap)
         except OSError as exc:
             data["conf_error"] = str(exc)
 
@@ -1933,8 +1938,10 @@ def hotspot_set(on: bool) -> dict[str, Any]:
     cfg = _load_saved_hotspot_config() or None
     if not cfg:
         cfg = _capture_hotspot_config()
+        if cfg and cfg.get("ssid"):
+            _save_hotspot_config(cfg)
     if not cfg or not cfg.get("ssid"):
-        return {"ok": False, "error": "no saved hotspot configuration to start"}
+        return {"ok": False, "error": "首次开启请先在「网络 → 无线热点」设置热点名称与密码并保存"}
 
     ssid = str(cfg["ssid"])
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in ssid) or len(ssid.encode("utf-8")) > 32:
@@ -1953,7 +1960,7 @@ def hotspot_set(on: bool) -> dict[str, Any]:
     if sec != "open":
         pw = str(cfg.get("password", ""))
         if len(pw) < 8:
-            return {"ok": False, "error": "saved hotspot password missing or too short"}
+            return {"ok": False, "error": "尚未保存热点密码，请先在「网络 → 无线热点」填写密码并保存一次"}
         cmd.append(pw)
     rc, out, err = _run_cmd(cmd, timeout=20.0)
     if rc != 0:
