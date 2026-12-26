@@ -188,7 +188,8 @@ chmod 0644 "$MACHINE_DIR"/usr/share/rpcd/ucode/*.uc "$MACHINE_DIR"/usr/share/uco
 chmod 0600 "$MACHINE_DIR"/etc/config/unisoc_apn "$MACHINE_DIR"/etc/config/mu300-charge 2>/dev/null || true
 
 cp -a "${SCRIPT_DIR}/overlay/." "$MACHINE_DIR/"
-chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-modemd" \
+chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
+    "$MACHINE_DIR/usr/libexec/bixi-modemd" \
     "$MACHINE_DIR/usr/libexec/bixi-bridge-call" \
     "$MACHINE_DIR/usr/libexec/bixi-sms" \
     "$MACHINE_DIR/etc/init.d/bixi-modemd" \
@@ -299,7 +300,7 @@ Requires=bixi-owrt-bridge.service
 [Service]
 Type=simple
 ExecStartPre=/usr/bin/mkdir -p /run/bixi-owrt /run/bixi-hotspot
-ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --drop-capability=CAP_NET_ADMIN,CAP_NET_RAW --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /sbin/init
+ExecStart=/usr/bin/systemd-nspawn --quiet --keep-unit --console=pipe --machine=openwrt --directory=/var/lib/machines/openwrt --drop-capability=CAP_NET_ADMIN,CAP_NET_RAW,CAP_SYS_ADMIN --bind=/run/bixi-owrt:/run/bixi-owrt --bind-ro=/run/bixi-hotspot:/run/bixi-hotspot /usr/libexec/bixi-container-init
 KillMode=mixed
 KillSignal=SIGTERM
 TimeoutStopSec=15
