@@ -1,0 +1,10 @@
+#!/bin/sh
+# SM8750 (xiaomi,bixi) wrapper for device-usb: auto-discover /sys/class/usb_role/*/role.
+if [ -z "${MU300_USB_ROLE_FILE:-}" ]; then
+    for _r in /sys/class/usb_role/*/role; do
+        [ -r "$_r" ] || continue
+        export MU300_USB_ROLE_FILE="$_r"
+        break
+    done
+fi
+exec /usr/libexec/unisoc-modem/device-usb.upstream "$@"

@@ -187,6 +187,10 @@ chmod 0755 "$MACHINE_DIR"/etc/init.d/* "$MACHINE_DIR"/usr/libexec/rpcd/* \
 chmod 0644 "$MACHINE_DIR"/usr/share/rpcd/ucode/*.uc "$MACHINE_DIR"/usr/share/ucode/mu300/*.uc 2>/dev/null || true
 chmod 0600 "$MACHINE_DIR"/etc/config/unisoc_apn "$MACHINE_DIR"/etc/config/mu300-charge 2>/dev/null || true
 
+if [ -f "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" ]; then
+    cp -f "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb.upstream"
+    chmod 0755 "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb.upstream"
+fi
 cp -a "${SCRIPT_DIR}/overlay/." "$MACHINE_DIR/"
 chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/bixi-modemd" \
@@ -196,7 +200,9 @@ chmod 0755 "$MACHINE_DIR/usr/libexec/bixi-container-init" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/action" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/data-sim" \
     "$MACHINE_DIR/usr/libexec/unisoc-modem/lock" \
-    "$MACHINE_DIR/usr/libexec/unisoc-modem/nfc"
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/nfc" \
+    "$MACHINE_DIR/usr/libexec/unisoc-modem/device-usb" \
+    "$MACHINE_DIR/usr/libexec/rpcd/bixi-wifi"
 chmod 0644 "$MACHINE_DIR/usr/share/ucode/mu300/dash.uc" \
     "$MACHINE_DIR/usr/share/ucode/mu300/rates.uc" \
     "$MACHINE_DIR/usr/share/rpcd/ucode/bixi_system.uc" \

@@ -1,0 +1,31 @@
+#!/bin/sh
+# rpcd backend for bixi Wi-Fi 7 Hotspot settings page -> host bixi-owrt-bridge.
+set -u
+BRIDGE=${BIXI_BRIDGE_CALL:-/usr/libexec/bixi-bridge-call}
+case "${1:-}:${2:-}" in
+    list:)
+        echo '{"get":{},"set":{"enabled":"String","ssid":"String","password":"String","band":"String","standard":"String","security":"String","hidden":"String","country":"String"}}'
+        ;;
+    call:get)
+        [ -x "$BRIDGE" ] || { echo '{"ok":false,"error":"bridge_unavailable"}'; exit 0; }
+        exec "$BRIDGE" '{"action":"hotspot_config_get"}'
+        ;;
+    call:set)
+        [ -x "$BRIDGE" ] || { echo '{"ok":false,"error":"bridge_unavailable"}'; exit 0; }
+        input=$(cat 2>/dev/null)
+        req=$(/usr/bin/ucode -e '
+            let raw = stdin.read("all") || "{}";
+            let obj = {};
+            try { obj = json(raw) || {}; } catch (e) {}
+            delete obj.ubus_rpc_session;
+            print(sprintf("%J", { action: "hotspot_config_set", config: obj }));
+        ' <<EOF
+$input
+EOF
+)
+        exec "$BRIDGE" "$req"
+        ;;
+    *)
+        echo '{"ok":false,"error":"invalid_method"}'
+        ;;
+esac

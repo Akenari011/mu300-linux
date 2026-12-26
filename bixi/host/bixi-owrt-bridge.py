@@ -1590,6 +1590,119 @@ def hotspot_set(on: bool) -> dict[str, Any]:
     return {"ok": True, "active": True, "hotspot": read_hotspot_status()}
 
 
+
+def _load_saved_hotspot_config() -> dict[str, Any]:
+    if HOTSPOT_SAVED.is_file():
+        try:
+            raw = json.loads(HOTSPOT_SAVED.read_text(encoding='utf-8'))
+            if isinstance(raw, dict):
+                return raw
+        except (OSError, json.JSONDecodeError):
+            pass
+    return {}
+
+
+def hotspot_config_get() -> dict[str, Any]:
+    st = read_hotspot_status()
+    live = _capture_hotspot_config() or {}
+    saved = _load_saved_hotspot_config()
+    merged = {**saved, **live}
+    pw = str(merged.get('password') or '')
+    return {
+        'ok': True,
+        'active': bool(st.get('active')),
+        'ssid': st.get('ssid') or merged.get('ssid') or 'XiaomiMIXFlip2',
+        'band': st.get('band') or merged.get('band') or 'a',
+        'standard': str(st.get('standard') or merged.get('standard') or '7'),
+        'security': st.get('security') or merged.get('security') or 'wpa2',
+        'hidden': bool(st.get('hidden') if st.get('active') else merged.get('hidden', False)),
+        'country': st.get('country') or merged.get('country') or '',
+        'channel': st.get('channel'),
+        'freq': st.get('freq'),
+        'width': st.get('width'),
+        'clients_count': st.get('clients_count'),
+        'has_password': len(pw) >= 8,
+    }
+
+
+def hotspot_config_set(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return {'ok': False, 'error': 'invalid hotspot payload'}
+    ctl = _find_bin(HOTSPOT_CTL)
+    if not ctl:
+        return {'ok': False, 'error': f'{HOTSPOT_CTL} not found or not executable'}
+    live = _capture_hotspot_config() or {}
+    saved = _load_saved_hotspot_config()
+    base = {**saved, **live}
+
+    enabled = _parse_bool(payload.get('enabled', True))
+    if enabled is None:
+        return {'ok': False, 'error': 'enabled must be boolean'}
+    ssid = str(payload.get('ssid') if payload.get('ssid') is not None else base.get('ssid', 'XiaomiMIXFlip2')).strip()
+    if not ssid or any(ord(ch) < 32 or ord(ch) == 127 for ch in ssid) or len(ssid.encode('utf-8')) > 32:
+        return {'ok': False, 'error': '热点名称无效（1-32字节，不能含控制字符）'}
+    band = str(payload.get('band') or base.get('band') or 'a')
+    if band not in ('bg', 'a', '6ghz'):
+        return {'ok': False, 'error': '频段必须为 bg / a / 6ghz'}
+    std = str(payload.get('standard') or base.get('standard') or '7')
+    if std not in ('5', '6', '7'):
+        return {'ok': False, 'error': 'Wi-Fi 标准必须为 5 / 6 / 7'}
+    sec = str(payload.get('security') or base.get('security') or 'wpa2')
+    if sec not in ('wpa2', 'wpa3', 'open'):
+        return {'ok': False, 'error': '加密方式必须为 wpa2 / wpa3 / open'}
+    if band == '6ghz' and sec != 'wpa3':
+        if sec == 'open':
+            return {'ok': False, 'error': '6 GHz 频段必须使用 WPA3 加密'}
+        sec = 'wpa3'
+    hidden_b = _parse_bool(payload.get('hidden', base.get('hidden', False)))
+    if hidden_b is None:
+        hidden_b = False
+    country = str(payload.get('country') or '').strip().upper()
+    if country and (not re.fullmatch(r'[A-Z]{2}', country) or country == '00'):
+        return {'ok': False, 'error': '国家码必须为两位大写字母（如 CN / JP / US）'}
+
+    pw_raw = payload.get('password')
+    if sec == 'open':
+        pw = ''
+    elif isinstance(pw_raw, str) and pw_raw != '':
+        if len(pw_raw) < 8 or len(pw_raw) > 63 or '|' in pw_raw or any(ord(c) < 32 or ord(c) > 126 for c in pw_raw):
+            return {'ok': False, 'error': '密码需为 8-63 位可见 ASCII 字符（不能含 |）'}
+        pw = pw_raw
+    else:
+        pw = str(base.get('password') or '')
+        if len(pw) < 8:
+            return {'ok': False, 'error': '首次启用加密热点请输入至少 8 位密码'}
+
+    new_cfg = {
+        'ssid': ssid,
+        'band': band,
+        'standard': std,
+        'security': sec,
+        'hidden': hidden_b,
+        'country': country or base.get('country') or '',
+        'password': pw,
+    }
+    _save_hotspot_config(new_cfg)
+
+    if country:
+        iw_bin = _find_bin(IW_BIN, ('/sbin/iw', '/usr/bin/iw'))
+        if iw_bin:
+            _run_cmd([iw_bin, 'reg', 'set', country], timeout=3.0)
+
+    if not enabled:
+        rc, out, err = _run_cmd([ctl, 'stop'], timeout=CMD_TIMEOUT_SEC)
+        if rc != 0:
+            return {'ok': False, 'error': _last_line(err or out, f'hotspot stop failed (exit {rc})')}
+        return {'ok': True, 'config': hotspot_config_get()}
+
+    cmd = [ctl, 'start', ssid, band, std, sec, '1' if hidden_b else '0']
+    if sec != 'open':
+        cmd.append(pw)
+    rc, out, err = _run_cmd(cmd, timeout=25.0)
+    if rc != 0:
+        return {'ok': False, 'error': _last_line(err or out, f'hotspot start failed (exit {rc})')}
+    return {'ok': True, 'config': hotspot_config_get()}
+
 # ------------------------------------------------------------------------ SMS
 
 def _open_dmail_db_ro() -> sqlite3.Connection:
@@ -2240,6 +2353,8 @@ def handle_request(req: Any) -> dict[str, Any]:
         return read_dmail_info(force=bool(req.get("fresh")))
     if action == "hotspot_status":
         return read_hotspot_status()
+    if action == "hotspot_config_get":
+        return hotspot_config_get()
     if action == "sim_slots":
         return read_sim_slots()
     if action == "sms_list":
@@ -2274,7 +2389,7 @@ def handle_request(req: Any) -> dict[str, Any]:
         return nfc_get()
 
     # Allowlisted control actions
-    if action in ("sms_send", "sms_delete", "hotspot_set", "data_set", "data_sim_set", "lock_set", "nfc_set"):
+    if action in ("sms_send", "sms_delete", "hotspot_set", "hotspot_config_set", "data_set", "data_sim_set", "lock_set", "nfc_set"):
         if not ALLOW_CONTROL:
             return {"ok": False, "error": "control actions are disabled"}
         if action == "sms_send":
@@ -2292,6 +2407,8 @@ def handle_request(req: Any) -> dict[str, Any]:
             if on is None:
                 return {"ok": False, "error": "on must be boolean"}
             return hotspot_set(on)
+        if action == "hotspot_config_set":
+            return hotspot_config_set(req.get("config"))
         if action == "data_set":
             on = _parse_bool(req.get("on"))
             if on is None:
