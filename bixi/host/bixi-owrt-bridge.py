@@ -79,7 +79,7 @@ WIRELESS_REGDOM_FILE = Path(os.environ.get("BIXI_WIRELESS_REGDOM_PATH", "/etc/co
 OWRT_DEFAULT_FILE = Path(os.environ.get("BIXI_OWRT_DEFAULT_FILE", "/etc/default/bixi-openwrt"))
 SYSTEMCTL_BIN = os.environ.get("BIXI_SYSTEMCTL_BIN", "/usr/bin/systemctl")
 OWRT_GUARD_TABLE = "bixi_owrt_guard"
-_AP_IFACE_RE = re.compile(r"(?:wlan|ap|uap)[0-9A-Za-z_-]{0,12}")
+_AP_IFACE_RE = re.compile(r"^(?:wlan|ap|uap)[0-9A-Za-z_-]{0,11}$")
 ALLOWED_PEER_UIDS: frozenset[int] | None = None
 HOSTAPD_CLI_BIN = os.environ.get("BIXI_HOSTAPD_CLI", "/usr/bin/hostapd_cli")
 IW_BIN = os.environ.get("BIXI_IW_BIN", "/usr/sbin/iw")
@@ -1894,7 +1894,7 @@ def hotspot_set(on: bool) -> dict[str, Any]:
     rc, out, err = _run_cmd(cmd, timeout=20.0)
     if rc != 0:
         _hotspot_idle_wake.set()
-        apply_owrt_guard_nft()
+        _sync_owrt_lan_binding()
         return {"ok": False, "error": _last_line(err or out, f"hotspot start failed (exit {rc})")}
     if cfg.get("txpower") is not None:
         _set_hotspot_txpower(cfg.get("txpower"))
@@ -2036,7 +2036,7 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
     rc, out, err = _run_cmd(cmd, timeout=25.0)
     if rc != 0:
         _hotspot_idle_wake.set()
-        apply_owrt_guard_nft()
+        _sync_owrt_lan_binding()
         return {'ok': False, 'error': _last_line(err or out, f'hotspot start failed (exit {rc})')}
     if tx_req is not None:
         ok_tx, _norm_tx, err_tx = _set_hotspot_txpower(tx_req)
@@ -3161,42 +3161,68 @@ def _owrt_listen_lan_enabled() -> bool:
     return val in ("1", "10.42.0.1:80")
 
 
+def _valid_ap_iface(iface: object) -> str:
+    """Validate a wireless AP interface name against the allowlist and IFNAMSIZ - 1 (15 bytes)."""
+    if not isinstance(iface, str):
+        return ""
+    s = iface.strip()
+    if not (1 <= len(s) <= 15):
+        return ""
+    return s if _AP_IFACE_RE.fullmatch(s) else ""
+
+
 def _hotspot_ap_runtime() -> tuple[bool, str]:
     """Check whether the bixi hotspot AP is genuinely active and return (active, iface)."""
     try:
         st = read_hotspot_status()
     except Exception:
-        return False, "wlan0"
-    if not bool(st.get("active")):
-        return False, "wlan0"
+        return False, ""
+    if not isinstance(st, dict) or not bool(st.get("active")):
+        return False, ""
+    iface = _valid_ap_iface(st.get("iface"))
+    if not iface:
+        return False, ""
     pid_file = HOTSPOT_DIR / "hostapd.pid"
-    if pid_file.is_file():
+    if not pid_file.is_file():
+        return False, ""
+    try:
+        pid_txt = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+        if not re.fullmatch(r"[0-9]+", pid_txt):
+            return False, ""
+        pid = int(pid_txt)
+        if pid <= 0:
+            return False, ""
         try:
-            pid_txt = pid_file.read_text(encoding="utf-8", errors="replace").strip()
-            pid = int(pid_txt)
-            if pid <= 0:
-                return False, "wlan0"
-            try:
-                os.kill(pid, 0)
-            except PermissionError:
-                pass
-            except OSError:
-                return False, "wlan0"
-        except (OSError, ValueError):
-            return False, "wlan0"
-    iface = str(st.get("iface") or "wlan0").strip()
-    if not _AP_IFACE_RE.fullmatch(iface):
-        iface = "wlan0"
+            os.kill(pid, 0)
+        except PermissionError:
+            pass
+        except OSError:
+            return False, ""
+        comm_file = PROC_DIR / str(pid) / "comm"
+        if not comm_file.is_file():
+            return False, ""
+        comm = comm_file.read_text(encoding="utf-8", errors="replace").strip().lower()
+        if "hostapd" not in comm:
+            return False, ""
+    except (OSError, ValueError):
+        return False, ""
     return True, iface
 
 
 def build_owrt_guard_nft(allow_lan: bool | None = None, ap_iface: str | None = None) -> str:
     """Return idempotent nftables script restricting TCP :80 to lo and (only when active) the hotspot AP iface."""
+    resolved_iface = ""
     if allow_lan is None:
         ap_active, detected_iface = _hotspot_ap_runtime()
         allow_lan = bool(_owrt_listen_lan_enabled() and ap_active)
-        if ap_iface is None:
-            ap_iface = detected_iface
+        if allow_lan:
+            resolved_iface = _valid_ap_iface(ap_iface) if ap_iface is not None else _valid_ap_iface(detected_iface)
+    elif allow_lan:
+        if ap_iface is not None:
+            resolved_iface = _valid_ap_iface(ap_iface)
+        else:
+            ap_active, detected_iface = _hotspot_ap_runtime()
+            resolved_iface = _valid_ap_iface(detected_iface) if ap_active else ""
     lines = [
         f"add table inet {OWRT_GUARD_TABLE}",
         f"delete table inet {OWRT_GUARD_TABLE}",
@@ -3210,12 +3236,10 @@ def build_owrt_guard_nft(allow_lan: bool | None = None, ap_iface: str | None = N
         '        tcp dport 80 iifname "wwan*" drop',
         '        tcp dport 80 iifname "Meta" drop',
     ]
-    if allow_lan:
-        iface = (ap_iface or "wlan0").strip()
-        if _AP_IFACE_RE.fullmatch(iface):
-            lines.append(
-                f'        tcp dport 80 iifname "{iface}" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 accept'
-            )
+    if allow_lan and resolved_iface:
+        lines.append(
+            f'        tcp dport 80 iifname "{resolved_iface}" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 accept'
+        )
     lines.extend([
         "        tcp dport 80 drop",
         "    }",
@@ -5298,7 +5322,6 @@ class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
 
 def serve(sock_path: str) -> int:
     _replay_persisted_state()
-    threading.Thread(target=_hotspot_idle_loop, daemon=True).start()
     parent = Path(sock_path).resolve().parent
     parent_existed = parent.exists()
     parent.mkdir(parents=True, exist_ok=True, mode=0o750)
@@ -5318,6 +5341,7 @@ def serve(sock_path: str) -> int:
     finally:
         os.umask(old_umask)
     os.chmod(sock_path, 0o660)
+    threading.Thread(target=_hotspot_idle_loop, daemon=True).start()
 
     def _shutdown(_signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()

@@ -752,29 +752,69 @@ class Round7M6HardeningAndFixes(Stage5Base):
         self.assertNotIn('iifname != "rmnet_data*"', rules_on)
         self.assertIn("tcp dport 80 drop", rules_on)
 
-        # allow_lan=True with non-wireless/malicious iface: fail closed (no LAN accept rule).
-        rules_bad_if = b.build_owrt_guard_nft(allow_lan=True, ap_iface="usb0")
-        self.assertNotIn("10.42.0.0/24", rules_bad_if)
+        # allow_lan=True with non-wireless, empty, over-IFNAMSIZ-1 (16-byte), or malicious iface: fail closed.
+        for bad_iface in ("usb0", "", "   ", "wlan0123456789ab", "wlan0\"; accept; #"):
+            rules_bad_if = b.build_owrt_guard_nft(allow_lan=True, ap_iface=bad_iface)
+            self.assertNotIn("10.42.0.0/24", rules_bad_if, f"bad_iface={bad_iface!r}")
+        # 15-byte interface name (IFNAMSIZ - 1) is the exact allowed upper bound.
+        rules_max_if = b.build_owrt_guard_nft(allow_lan=True, ap_iface="wlan0123456789a")
+        self.assertIn('tcp dport 80 iifname "wlan0123456789a" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 accept', rules_max_if)
 
-        # Dynamic runtime auto-selection: requires BOTH BIXI_OWRT_LISTEN_LAN=1 and active hotspot AP.
+        # Dynamic runtime auto-selection: requires BIXI_OWRT_LISTEN_LAN=1, valid AP iface,
+        # existing hostapd.pid, live process, AND /proc/<pid>/comm matching hostapd.
         def_file = self.tmp / "etc/default/bixi-openwrt"
         def_file.parent.mkdir(parents=True)
         b.OWRT_DEFAULT_FILE = def_file
         b.HOTSPOT_DIR = self.tmp / "run/bixi-hotspot"
         b.HOTSPOT_DIR.mkdir(parents=True)
+        fake_proc = self.tmp / "proc"
+        fake_proc.mkdir(parents=True)
+        b.PROC_DIR = fake_proc
+        live_pid = os.getpid()
+        pid_file = b.HOTSPOT_DIR / "hostapd.pid"
+        comm_file = fake_proc / str(live_pid) / "comm"
+        comm_file.parent.mkdir(parents=True)
+
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("BIXI_OWRT_DEFAULT_FILE", None)
-            def_file.write_text("BIXI_OWRT_LISTEN_LAN=0\n", encoding="utf-8")
+
+            # 1) allow_lan=True, ap_iface=None with no active AP fails closed (no blind wlan0 fallback).
+            b.read_hotspot_status = lambda: {"active": False, "iface": "wlan0"}
+            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft(allow_lan=True, ap_iface=None))
+
+            # 2) active=True but MISSING hostapd.pid must fail closed.
+            def_file.write_text("BIXI_OWRT_LISTEN_LAN=1\n", encoding="utf-8")
             b.read_hotspot_status = lambda: {"active": True, "iface": "wlan0"}
+            self.assertEqual(b._hotspot_ap_runtime(), (False, ""))
+            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft())
+            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft(allow_lan=True, ap_iface=None))
+
+            # 3) hostapd.pid points to live PID whose /proc/<pid>/comm is NOT hostapd (PID reuse) -> fail closed.
+            pid_file.write_text(f"{live_pid}\n", encoding="utf-8")
+            comm_file.write_text("python3\n", encoding="utf-8")
+            self.assertEqual(b._hotspot_ap_runtime(), (False, ""))
+            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft())
+
+            # 4) Valid hostapd comm, but status.json has invalid or missing iface -> fail closed (no wlan0 fallback).
+            comm_file.write_text("hostapd\n", encoding="utf-8")
+            for bad_st in ({"active": True, "iface": "usb0"}, {"active": True}, {"active": True, "iface": ""}):
+                b.read_hotspot_status = lambda s=bad_st: s
+                self.assertEqual(b._hotspot_ap_runtime(), (False, ""), bad_st)
+                self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft(), bad_st)
+
+            # 5) Genuine active AP (valid iface + live hostapd.pid + comm=hostapd), gated by BIXI_OWRT_LISTEN_LAN.
+            b.read_hotspot_status = lambda: {"active": True, "iface": "wlan0"}
+            self.assertEqual(b._hotspot_ap_runtime(), (True, "wlan0"))
+            def_file.write_text("BIXI_OWRT_LISTEN_LAN=0\n", encoding="utf-8")
             self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft())
 
             def_file.write_text("BIXI_OWRT_LISTEN_LAN=1\n", encoding="utf-8")
-            b.read_hotspot_status = lambda: {"active": False, "iface": "wlan0"}
-            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft())
-
-            b.read_hotspot_status = lambda: {"active": True, "iface": "wlan0"}
             auto_on = b.build_owrt_guard_nft()
             self.assertIn('tcp dport 80 iifname "wlan0" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 accept', auto_on)
+
+            b.read_hotspot_status = lambda: {"active": False, "iface": "wlan0"}
+            self.assertEqual(b._hotspot_ap_runtime(), (False, ""))
+            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft())
 
     def test_m6_f2_unix_socket_peercred_and_dir_mode(self):
         import socket
@@ -1017,10 +1057,11 @@ class Round7M6HardeningAndFixes(Stage5Base):
             self.assertEqual(len(guard_calls), 1)
             self.assertIn(["/usr/bin/systemctl", "try-restart", "--no-block", "bixi-openwrt.service"], run_calls)
 
-            # hotspot_config_set start failure also wakes idle loop & reconciles nft guard.
+            # hotspot_config_set & hotspot_set start failures also wake idle loop & sync LAN binding.
             b._hotspot_idle_wake.clear()
             guard_calls.clear()
-            b._run_cmd = lambda cmd, timeout=15.0: (1, "", "simulated start error")
+            run_calls.clear()
+            b._run_cmd = lambda cmd, timeout=15.0: (run_calls.append(list(cmd)) or (1, "", "simulated start error"))
             r_fail = b.hotspot_config_set({
                 "enabled": True,
                 "ssid": "FailNet",
@@ -1032,6 +1073,16 @@ class Round7M6HardeningAndFixes(Stage5Base):
             self.assertFalse(r_fail["ok"])
             self.assertTrue(b._hotspot_idle_wake.is_set())
             self.assertEqual(len(guard_calls), 1)
+            self.assertIn(["/usr/bin/systemctl", "try-restart", "--no-block", "bixi-openwrt.service"], run_calls)
+
+            b._hotspot_idle_wake.clear()
+            guard_calls.clear()
+            run_calls.clear()
+            r_hs_fail = b.hotspot_set(True)
+            self.assertFalse(r_hs_fail["ok"])
+            self.assertTrue(b._hotspot_idle_wake.is_set())
+            self.assertEqual(len(guard_calls), 1)
+            self.assertIn(["/usr/bin/systemctl", "try-restart", "--no-block", "bixi-openwrt.service"], run_calls)
 
     def test_m6_f6_install_lpac_and_uninstall_cleanup(self):
         install_path = REPO / "bixi/install-bixi-openwrt.sh"
