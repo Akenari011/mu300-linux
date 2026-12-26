@@ -114,7 +114,7 @@ fi
 
 # 4. Install packages via apk inside systemd-nspawn (no Docker, no host mutation).
 log "Installing LuCI, ucode modules, and Aurora packages inside container"
-PKG_STAGE="$MACHINE_DIR/tmp/bixi-apks"
+PKG_STAGE="$MACHINE_DIR/root/bixi-apks"
 mkdir -p "$PKG_STAGE"
 cp "$THEME_PATH" "$PKG_STAGE/luci-theme-aurora.apk"
 for f in "${AURORA_CONFIG_APKS[@]}"; do
@@ -128,7 +128,7 @@ systemd-nspawn --quiet --directory="$MACHINE_DIR" /bin/sh -e -c '
         ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop \
         ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-socket \
         rpcd-mod-ucode jsonfilter flock curl ca-bundle
-    apk add --allow-untrusted /tmp/bixi-apks/*.apk
+    apk add --allow-untrusted /root/bixi-apks/*.apk
     apk del procd-ujail procd-seccomp >/dev/null 2>&1 || true
 '
 rm -rf "$PKG_STAGE"
