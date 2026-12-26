@@ -78,8 +78,17 @@ fi
 # Optional controlled hotspot LAN binding when BIXI_OWRT_LISTEN_LAN=1 and 10.42.0.1 is present.
 UHTTPD_LISTEN="-p 127.0.0.1:80"
 if [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] || [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "10.42.0.1:80" ]; then
-    if (command -v ip >/dev/null 2>&1 && ip -4 addr show 2>/dev/null | grep -q 'inet 10\.42\.0\.1/') \
-       || grep -q '10\.42\.0\.1' /proc/net/fib_trie 2>/dev/null; then
+    has_lan_ip=0
+    if command -v ip >/dev/null 2>&1; then
+        if ip -4 -o addr show 2>/dev/null | grep -qE '^[0-9]+:[[:space:]]+(wlan|ap|uap)[^[:space:]]*[[:space:]]+inet 10\.42\.0\.1/'; then
+            has_lan_ip=1
+        fi
+    elif [ -r /proc/net/fib_trie ]; then
+        if awk '/^Local:/{in_local=1; next} /^[A-Za-z]/{in_local=0} in_local && /\|-- 10\.42\.0\.1[[:space:]]*$/{hit=1; next} hit && /\/32 host LOCAL/{found=1; exit 0} {hit=0} END{exit(found?0:1)}' /proc/net/fib_trie 2>/dev/null; then
+            has_lan_ip=1
+        fi
+    fi
+    if [ "$has_lan_ip" = "1" ]; then
         UHTTPD_LISTEN="$UHTTPD_LISTEN -p 10.42.0.1:80"
     fi
 fi

@@ -31,13 +31,13 @@ class Stage5Base(unittest.TestCase):
                      "HOTSPOT_IDLE_FILE", "HOTSPOT_CTL", "ACCEL_STATE_FILE", "BAND_LOCKS_FILE",
                      "QMI_MENU_BIN", "LPAC_BIN", "EUICC_LOCK_FILE", "EUICC_RUN_DIR",
                      "EUICC_TRUST_DIR", "HOTSPOT_SAVED_LEGACY", "WIRELESS_REGDOM_FILE",
-                     "ALLOWED_PEER_UIDS"):
+                     "OWRT_DEFAULT_FILE", "SYSTEMCTL_BIN", "ALLOWED_PEER_UIDS"):
             old = getattr(b, name)
             self.addCleanup(setattr, b, name, old)
         b._band_caps_cache.clear()
         b._euicc_trust_cache.clear()
         self.addCleanup(b._euicc_trust_cache.clear)
-        for name in ("_nft_run", "_run_cmd", "_find_bin", "read_hotspot_status", "hotspot_clients", "_is_external_power"):
+        for name in ("_nft_run", "_run_cmd", "_find_bin", "read_hotspot_status", "hotspot_clients", "_is_external_power", "apply_owrt_guard_nft"):
             self.addCleanup(setattr, b, name, getattr(b, name))
         with b._euicc_jobs_lock:
             b._euicc_jobs_mem.clear()
@@ -690,14 +690,91 @@ class Round7M6HardeningAndFixes(Stage5Base):
         self.assertIn("10.42.0.1:80", init_text)
         self.assertIn("bixi-owrt-guard.service", install_text)
         self.assertIn("--apply-guard", install_text)
+        # Never unconditionally fall back with || grep to /proc/net/fib_trie.
+        self.assertNotIn("|| grep -q '10\\.42\\.0\\.1' /proc/net/fib_trie", init_text)
+        self.assertIn("elif [ -r /proc/net/fib_trie ]; then", init_text)
 
-        rules = b.build_owrt_guard_nft()
-        self.assertIn("table inet bixi_owrt_guard", rules)
-        self.assertIn("chain input", rules)
-        self.assertIn('tcp dport 80 iifname "lo" accept', rules)
-        self.assertIn('tcp dport 80 iifname "rmnet_data*" drop', rules)
-        self.assertIn('ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 iifname != "rmnet_data*" accept', rules)
-        self.assertIn("tcp dport 80 drop", rules)
+        # Verify exact /proc/net/fib_trie awk matcher against false positives (Case 2.5 & 2.6) and true local match.
+        awk_prog = (
+            "/^Local:/{in_local=1; next} /^[A-Za-z]/{in_local=0} "
+            "in_local && /\\|-- 10\\.42\\.0\\.1[[:space:]]*$/{hit=1; next} "
+            "hit && /\\/32 host LOCAL/{found=1; exit 0} {hit=0} END{exit(found?0:1)}"
+        )
+        self.assertIn(awk_prog, init_text)
+        fp_prefix = (
+            "Main:\n"
+            "  +-- 10.42.0.0/24\n"
+            "     |-- 10.42.0.10\n"
+            "        /32 host LOCAL\n"
+            "Local:\n"
+            "  +-- 10.42.0.0/24\n"
+            "     |-- 10.42.0.10\n"
+            "        /32 host LOCAL\n"
+        )
+        fp_remote = (
+            "Main:\n"
+            "  +-- 10.42.0.0/24\n"
+            "     |-- 10.42.0.1\n"
+            "        /32 link UNICAST\n"
+            "Local:\n"
+            "  +-- 10.42.0.0/24\n"
+            "     |-- 10.42.0.23\n"
+            "        /32 host LOCAL\n"
+        )
+        tp_local = (
+            "Main:\n"
+            "  +-- 10.42.0.0/24\n"
+            "     |-- 10.42.0.1\n"
+            "        /32 host LOCAL\n"
+            "Local:\n"
+            "  +-- 10.42.0.0/24\n"
+            "     |-- 10.42.0.1\n"
+            "        /32 host LOCAL\n"
+        )
+        self.assertNotEqual(subprocess.run(["awk", awk_prog], input=fp_prefix, text=True).returncode, 0)
+        self.assertNotEqual(subprocess.run(["awk", awk_prog], input=fp_remote, text=True).returncode, 0)
+        self.assertEqual(subprocess.run(["awk", awk_prog], input=tp_local, text=True).returncode, 0)
+
+        # allow_lan=False: lo only, explicit cellular/Meta drops, NO 10.42.0.0/24 accept and NO blacklist != rule.
+        rules_off = b.build_owrt_guard_nft(allow_lan=False)
+        self.assertIn("table inet bixi_owrt_guard", rules_off)
+        self.assertIn("chain input", rules_off)
+        self.assertIn('tcp dport 80 iifname "lo" accept', rules_off)
+        for bad_if in ("rmnet_data*", "rmnet*", "ccmni*", "wwan*", "Meta"):
+            self.assertIn(f'tcp dport 80 iifname "{bad_if}" drop', rules_off)
+        self.assertNotIn("10.42.0.0/24", rules_off)
+        self.assertNotIn('iifname != "rmnet_data*"', rules_off)
+        self.assertIn("tcp dport 80 drop", rules_off)
+
+        # allow_lan=True with valid AP iface: strict interface whitelist, NO blacklist != rule.
+        rules_on = b.build_owrt_guard_nft(allow_lan=True, ap_iface="wlan0")
+        self.assertIn('tcp dport 80 iifname "wlan0" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 accept', rules_on)
+        self.assertNotIn('iifname != "rmnet_data*"', rules_on)
+        self.assertIn("tcp dport 80 drop", rules_on)
+
+        # allow_lan=True with non-wireless/malicious iface: fail closed (no LAN accept rule).
+        rules_bad_if = b.build_owrt_guard_nft(allow_lan=True, ap_iface="usb0")
+        self.assertNotIn("10.42.0.0/24", rules_bad_if)
+
+        # Dynamic runtime auto-selection: requires BOTH BIXI_OWRT_LISTEN_LAN=1 and active hotspot AP.
+        def_file = self.tmp / "etc/default/bixi-openwrt"
+        def_file.parent.mkdir(parents=True)
+        b.OWRT_DEFAULT_FILE = def_file
+        b.HOTSPOT_DIR = self.tmp / "run/bixi-hotspot"
+        b.HOTSPOT_DIR.mkdir(parents=True)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BIXI_OWRT_DEFAULT_FILE", None)
+            def_file.write_text("BIXI_OWRT_LISTEN_LAN=0\n", encoding="utf-8")
+            b.read_hotspot_status = lambda: {"active": True, "iface": "wlan0"}
+            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft())
+
+            def_file.write_text("BIXI_OWRT_LISTEN_LAN=1\n", encoding="utf-8")
+            b.read_hotspot_status = lambda: {"active": False, "iface": "wlan0"}
+            self.assertNotIn("10.42.0.0/24", b.build_owrt_guard_nft())
+
+            b.read_hotspot_status = lambda: {"active": True, "iface": "wlan0"}
+            auto_on = b.build_owrt_guard_nft()
+            self.assertIn('tcp dport 80 iifname "wlan0" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 accept', auto_on)
 
     def test_m6_f2_unix_socket_peercred_and_dir_mode(self):
         import socket
@@ -707,13 +784,39 @@ class Round7M6HardeningAndFixes(Stage5Base):
         self.assertIn("RuntimeDirectoryMode=0750", install_text)
         self.assertNotIn("RuntimeDirectoryMode=0755", install_text)
 
-        # Strict BIXI_ALLOWED_UIDS parsing (fail-closed on invalid input).
+        # Strict ASCII-only BIXI_ALLOWED_UIDS parsing (fail-closed on invalid or non-ASCII Unicode digits).
         self.assertEqual(b._parse_allowed_uids(None), frozenset({0}))
         self.assertEqual(b._parse_allowed_uids(""), frozenset({0}))
         self.assertEqual(b._parse_allowed_uids("1000, 1001"), frozenset({0, 1000, 1001}))
         self.assertEqual(b._parse_allowed_uids("1000,bad"), frozenset({0}))
         self.assertEqual(b._parse_allowed_uids("-1"), frozenset({0}))
         self.assertEqual(b._parse_allowed_uids("0,,1000"), frozenset({0}))
+        self.assertEqual(b._parse_allowed_uids("\uff11\uff10\uff10\uff11"), frozenset({0}))
+        self.assertEqual(b._parse_allowed_uids("\u0661\u0660\u0660\u0661"), frozenset({0}))
+
+        # Verify serve() binds socket with 0o660 immediately under umask=0o000 (zero TOCTOU window) & parent 0o750.
+        toctou_sock = self.tmp / "fresh-run-dir" / "bridge.sock"
+        observed_pre_chmod = []
+        real_chmod = os.chmod
+
+        def spy_chmod(path, mode, *args, **kwargs):
+            if str(path) == str(toctou_sock):
+                observed_pre_chmod.append(stat.S_IMODE(os.stat(path).st_mode))
+            return real_chmod(path, mode, *args, **kwargs)
+
+        prev_umask = os.umask(0o000)
+        try:
+            with mock.patch.object(b, "_replay_persisted_state"), \
+                 mock.patch.object(b.threading, "Thread"), \
+                 mock.patch.object(b.signal, "signal"), \
+                 mock.patch.object(b.ThreadedUnixServer, "serve_forever", return_value=None), \
+                 mock.patch.object(b.os, "chmod", side_effect=spy_chmod):
+                rc_srv = b.serve(str(toctou_sock))
+                self.assertEqual(rc_srv, 0)
+        finally:
+            os.umask(prev_umask)
+        self.assertEqual(observed_pre_chmod, [0o660], f"TOCTOU pre-chmod mode={observed_pre_chmod}")
+        self.assertEqual(stat.S_IMODE(toctou_sock.parent.stat().st_mode), 0o750)
 
         sock_path = str(self.tmp / "auth-bridge.sock")
         server = b.ThreadedUnixServer(sock_path, b.BridgeHandler)
@@ -724,7 +827,10 @@ class Round7M6HardeningAndFixes(Stage5Base):
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                     s.settimeout(3)
                     s.connect(sock_path)
-                    s.sendall(b'{"action":"ping"}\n')
+                    try:
+                        s.sendall(b'{"action":"ping"}\n')
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
                     data = b""
                     while not data.endswith(b"\n"):
                         chunk = s.recv(65536)
@@ -735,14 +841,16 @@ class Round7M6HardeningAndFixes(Stage5Base):
 
             # 1) Non-allowlisted peer UID is rejected before handle_request is invoked.
             b.ALLOWED_PEER_UIDS = frozenset({0})
-            with mock.patch.object(b, "_get_peer_cred", return_value=(4242, 65534, 65534)),                  mock.patch.object(b, "handle_request") as mock_dispatch:
+            with mock.patch.object(b, "_get_peer_cred", return_value=(4242, 65534, 65534)), \
+                 mock.patch.object(b, "handle_request") as mock_dispatch:
                 resp = send_ping()
                 self.assertEqual(resp["ok"], 0)
                 self.assertEqual(resp["error"], "unauthorized_peer")
                 mock_dispatch.assert_not_called()
 
             # 2) SO_PEERCRED failure fails closed and never dispatches.
-            with mock.patch.object(b, "_get_peer_cred", return_value=None),                  mock.patch.object(b, "handle_request") as mock_dispatch:
+            with mock.patch.object(b, "_get_peer_cred", return_value=None), \
+                 mock.patch.object(b, "handle_request") as mock_dispatch:
                 resp = send_ping()
                 self.assertEqual(resp["ok"], 0)
                 self.assertEqual(resp["error"], "unauthorized_peer")
@@ -772,8 +880,9 @@ class Round7M6HardeningAndFixes(Stage5Base):
     def test_m6_f3_country_sync_atomic_wireless_regdom(self):
         reg_file = self.tmp / "etc/conf.d/wireless-regdom"
         reg_file.parent.mkdir(parents=True)
-        reg_file.write_text("# comment\nWIRELESS_REGDOM=\"CN\"\n", encoding="utf-8")
+        reg_file.write_text('# comment\nWIRELESS_REGDOM="CN"\n', encoding="utf-8")
         b.WIRELESS_REGDOM_FILE = reg_file
+        b.OWRT_DEFAULT_FILE = self.tmp / "etc/default/nonexistent-bixi-openwrt"
         b.HOTSPOT_SAVED = self.tmp / "var/lib/bixi-owrt/hotspot-saved.json"
         b.HOTSPOT_DIR = self.tmp / "run/bixi-hotspot"
         b.HOTSPOT_DIR.mkdir(parents=True)
@@ -794,6 +903,7 @@ class Round7M6HardeningAndFixes(Stage5Base):
 
         b._run_cmd = fake_run
         b._find_bin = lambda cfg, fb=(): str(fake_ctl) if cfg == str(fake_ctl) else "/usr/sbin/iw"
+        b.apply_owrt_guard_nft = lambda *a, **kw: (True, None)
         b.read_hotspot_status = lambda: {"active": True, "ssid": "Bixi6G", "band": "6ghz", "standard": "7", "security": "wpa3", "country": "JP"}
         b.hotspot_clients = lambda: {"clients_count": 0, "clients": []}
 
@@ -842,38 +952,94 @@ class Round7M6HardeningAndFixes(Stage5Base):
         self.assertEqual(stat.S_IMODE(new_saved.stat().st_mode), 0o600)
         self.assertEqual(json.loads(new_saved.read_text(encoding="utf-8"))["ssid"], "MigratedNet")
 
-        # Immediate _hotspot_idle_wake on hotspot_set(True/False) and hotspot_config_set().
+        # Invalid UTF-8 bytes in new path fall back gracefully to valid legacy path and heal new path.
+        new_saved.write_bytes(b"\xff\xfe\x00\x80")
+        healed = b._load_saved_hotspot_config()
+        self.assertEqual(healed["ssid"], "MigratedNet")
+        self.assertEqual(json.loads(new_saved.read_text(encoding="utf-8"))["ssid"], "MigratedNet")
+
+        # Invalid UTF-8 bytes in BOTH new and legacy paths degrade cleanly to {} without raising UnicodeDecodeError.
+        new_saved.write_bytes(b"\xff\xfe\x00\x80")
+        legacy_saved.write_bytes(b"\xff\xfe\x00\x80")
+        self.assertEqual(b._load_saved_hotspot_config(), {})
+
+        # Restore valid saved config for start/stop + LAN binding sync tests.
+        new_saved.write_text(json.dumps(legacy_cfg), encoding="utf-8")
+
+        # Immediate _hotspot_idle_wake, apply_owrt_guard_nft, and systemctl try-restart under BIXI_OWRT_LISTEN_LAN=1.
         fake_ctl = self.tmp / "bixi-hotspot-ctl"
         fake_ctl.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         fake_ctl.chmod(0o755)
         b.HOTSPOT_CTL = str(fake_ctl)
         b.HOTSPOT_DIR = self.tmp / "run/bixi-hotspot"
         b.HOTSPOT_DIR.mkdir(parents=True)
-        b._run_cmd = lambda cmd, timeout=15.0: (0, "", "")
-        b._find_bin = lambda cfg, fb=(): str(fake_ctl) if cfg == str(fake_ctl) else None
-        b.read_hotspot_status = lambda: {"active": True, "ssid": "MigratedNet", "band": "a", "standard": "7", "security": "wpa2"}
+        def_file = self.tmp / "etc/default/bixi-openwrt"
+        def_file.parent.mkdir(parents=True)
+        def_file.write_text("BIXI_OWRT_LISTEN_LAN=1\n", encoding="utf-8")
+        b.OWRT_DEFAULT_FILE = def_file
+        b.SYSTEMCTL_BIN = "/usr/bin/systemctl"
+
+        run_calls = []
+        guard_calls = []
+        b._run_cmd = lambda cmd, timeout=15.0: (run_calls.append(list(cmd)) or (0, "", ""))
+        b._find_bin = lambda cfg, fb=(): str(fake_ctl) if cfg == str(fake_ctl) else ("/usr/bin/systemctl" if cfg == "/usr/bin/systemctl" else None)
+        b.apply_owrt_guard_nft = lambda *a, **kw: (guard_calls.append((a, kw)) or (True, None))
+        b.read_hotspot_status = lambda: {"active": True, "iface": "wlan0", "ssid": "MigratedNet", "band": "a", "standard": "7", "security": "wpa2"}
         b.hotspot_clients = lambda: {"clients_count": 0, "clients": []}
 
-        b._hotspot_idle_wake.clear()
-        r_on = b.hotspot_set(True)
-        self.assertTrue(r_on["ok"], r_on)
-        self.assertTrue(b._hotspot_idle_wake.is_set())
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BIXI_OWRT_DEFAULT_FILE", None)
 
-        b._hotspot_idle_wake.clear()
-        r_off = b.hotspot_set(False)
-        self.assertTrue(r_off["ok"], r_off)
-        self.assertTrue(b._hotspot_idle_wake.is_set())
+            b._hotspot_idle_wake.clear()
+            run_calls.clear()
+            guard_calls.clear()
+            r_on = b.hotspot_set(True)
+            self.assertTrue(r_on["ok"], r_on)
+            self.assertTrue(b._hotspot_idle_wake.is_set())
+            self.assertEqual(len(guard_calls), 1)
+            self.assertIn(["/usr/bin/systemctl", "try-restart", "--no-block", "bixi-openwrt.service"], run_calls)
 
-        b._hotspot_idle_wake.clear()
-        r_cfg = b.hotspot_config_set({"enabled": False})
-        self.assertTrue(r_cfg["ok"], r_cfg)
-        self.assertTrue(b._hotspot_idle_wake.is_set())
+            b._hotspot_idle_wake.clear()
+            run_calls.clear()
+            guard_calls.clear()
+            r_off = b.hotspot_set(False)
+            self.assertTrue(r_off["ok"], r_off)
+            self.assertTrue(b._hotspot_idle_wake.is_set())
+            self.assertEqual(len(guard_calls), 1)
+            self.assertIn(["/usr/bin/systemctl", "try-restart", "--no-block", "bixi-openwrt.service"], run_calls)
+
+            b._hotspot_idle_wake.clear()
+            run_calls.clear()
+            guard_calls.clear()
+            r_cfg = b.hotspot_config_set({"enabled": False})
+            self.assertTrue(r_cfg["ok"], r_cfg)
+            self.assertTrue(b._hotspot_idle_wake.is_set())
+            self.assertEqual(len(guard_calls), 1)
+            self.assertIn(["/usr/bin/systemctl", "try-restart", "--no-block", "bixi-openwrt.service"], run_calls)
+
+            # hotspot_config_set start failure also wakes idle loop & reconciles nft guard.
+            b._hotspot_idle_wake.clear()
+            guard_calls.clear()
+            b._run_cmd = lambda cmd, timeout=15.0: (1, "", "simulated start error")
+            r_fail = b.hotspot_config_set({
+                "enabled": True,
+                "ssid": "FailNet",
+                "band": "6ghz",
+                "standard": "7",
+                "security": "wpa3",
+                "password": "testpassword123",
+            })
+            self.assertFalse(r_fail["ok"])
+            self.assertTrue(b._hotspot_idle_wake.is_set())
+            self.assertEqual(len(guard_calls), 1)
 
     def test_m6_f6_install_lpac_and_uninstall_cleanup(self):
-        install_text = (REPO / "bixi/install-bixi-openwrt.sh").read_text(encoding="utf-8")
+        install_path = REPO / "bixi/install-bixi-openwrt.sh"
+        install_text = install_path.read_text(encoding="utf-8")
         uninstall_path = REPO / "bixi/uninstall-bixi-openwrt.sh"
         uninstall_text = uninstall_path.read_text(encoding="utf-8")
 
+        subprocess.run(["bash", "-n", str(install_path)], check=True)
         subprocess.run(["bash", "-n", str(uninstall_path)], check=True)
         subprocess.run(["sh", "-n", str(REPO / "bixi/overlay/usr/libexec/bixi-container-init")], check=True)
 
@@ -882,6 +1048,42 @@ class Round7M6HardeningAndFixes(Stage5Base):
         self.assertIn("--lpac-bin", install_text)
         self.assertRegex(install_text, r"BIXI_LPAC_SHA256:-[0-9a-f]{64}")
 
+        # Empty --lpac-bin values must exit 2 rather than silently falling back to online download.
+        for bad_args in (["--lpac-bin="], ["--lpac-bin", ""]):
+            r = subprocess.run(["bash", str(install_path), *bad_args], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, (bad_args, r.stderr))
+
+        # Local --lpac-bin preflight verification must happen BEFORE stopping bixi-openwrt.service.
+        self.assertLess(
+            install_text.index("Preflight verifying local bixi-lpac SHA-256"),
+            install_text.index("systemctl stop bixi-openwrt.service"),
+        )
+
+        # Verify download_verified removes .part.$$ file on SHA-256 mismatch.
+        dl_dir = self.tmp / "dl-test"
+        dl_dir.mkdir()
+        fake_src = dl_dir / "bad.bin"
+        fake_src.write_bytes(b"corrupted-payload")
+        dl_script = f"""
+set -euo pipefail
+die() {{ echo "ERROR: $*" >&2; exit 1; }}
+log() {{ echo "==> $*"; }}
+curl() {{
+    local out=""
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "-o" ]; then out="$2"; shift 2; else shift; fi
+    done
+    cp "{fake_src}" "$out"
+}}
+""" + install_text[install_text.index("verify_sha256() {"):install_text.index("# Preflight local bixi-lpac")] + f"""
+download_verified "https://example.invalid/bixi-lpac" "{dl_dir}/bixi-lpac" "0000000000000000000000000000000000000000000000000000000000000000"
+"""
+        r_dl = subprocess.run(["bash", "-c", dl_script], capture_output=True, text=True)
+        self.assertNotEqual(r_dl.returncode, 0)
+        self.assertIn("SHA-256 mismatch", r_dl.stderr)
+        self.assertEqual(list(dl_dir.glob("*.part.*")), [])
+        self.assertFalse((dl_dir / "bixi-lpac").exists())
+
         for tbl in ("bixi_accel", "bixi_ttl", "bixi_owrt_guard"):
             self.assertIn(tbl, uninstall_text)
         self.assertIn("/usr/local/share/bixi-euicc", uninstall_text)
@@ -889,6 +1091,7 @@ class Round7M6HardeningAndFixes(Stage5Base):
         self.assertIn("bixi-owrt-guard.service", uninstall_text)
         self.assertIn("--purge", uninstall_text)
         self.assertIn("/var/lib/bixi-owrt", uninstall_text)
+        self.assertIn("/etc/default/bixi-openwrt", uninstall_text)
 
 
 if __name__ == "__main__":

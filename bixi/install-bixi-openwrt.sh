@@ -43,11 +43,12 @@ while [ "$#" -gt 0 ]; do
         --skip-lpac) SKIP_LPAC=1 ;;
         --lpac-bin)
             shift
-            [ "$#" -gt 0 ] || { echo "ERROR: --lpac-bin requires a file path" >&2; exit 2; }
+            [ "$#" -gt 0 ] && [ -n "$1" ] || { echo "ERROR: --lpac-bin requires a non-empty file path" >&2; exit 2; }
             LPAC_LOCAL_BIN="$1"
             ;;
         --lpac-bin=*)
             LPAC_LOCAL_BIN="${1#*=}"
+            [ -n "$LPAC_LOCAL_BIN" ] || { echo "ERROR: --lpac-bin requires a non-empty file path" >&2; exit 2; }
             ;;
         -h|--help)
             echo "Usage: $0 [--no-start] [--upgrade|--fresh] [--lpac-bin <path>] [--skip-lpac]"
@@ -79,7 +80,10 @@ done
 verify_sha256() {
     local file="$1" want="$2" got
     got="$(sha256sum "$file" | awk '{print $1}')"
-    [ "$got" = "$want" ] || die "SHA-256 mismatch for $file (expected $want, got $got)"
+    if [ "$got" != "$want" ]; then
+        echo "ERROR: SHA-256 mismatch for $file (expected $want, got $got)" >&2
+        return 1
+    fi
 }
 
 download_verified() {
@@ -94,9 +98,19 @@ download_verified() {
     log "Downloading $(basename "$dst")"
     local part="${dst}.part.$$"
     curl -fL --retry 3 -o "$part" "$url" || { rm -f "$part"; die "Download failed: $url"; }
-    verify_sha256 "$part" "$want"
+    if ! verify_sha256 "$part" "$want"; then
+        rm -f "$part"
+        exit 1
+    fi
     mv -f "$part" "$dst"
 }
+
+# Preflight local bixi-lpac before touching services, cache, or container state.
+if [ "$SKIP_LPAC" -eq 0 ] && [ -n "$LPAC_LOCAL_BIN" ]; then
+    [ -f "$LPAC_LOCAL_BIN" ] && [ -s "$LPAC_LOCAL_BIN" ] || die "bixi-lpac binary not found or empty: $LPAC_LOCAL_BIN"
+    log "Preflight verifying local bixi-lpac SHA-256"
+    verify_sha256 "$LPAC_LOCAL_BIN" "$LPAC_SHA256" || exit 1
+fi
 
 mkdir -p "$CACHE_DIR"
 
@@ -344,9 +358,9 @@ chmod 0644 "$MACHINE_DIR/www/luci-static/resources/view/mu300/bixi_wifi.js" \
     "$MACHINE_DIR/usr/share/luci/menu.d/unisoc-euicc.json"
 if [ "$SKIP_LPAC" -eq 0 ]; then
     if [ -n "$LPAC_LOCAL_BIN" ]; then
-        [ -s "$LPAC_LOCAL_BIN" ] || die "bixi-lpac binary not found: $LPAC_LOCAL_BIN"
+        [ -f "$LPAC_LOCAL_BIN" ] && [ -s "$LPAC_LOCAL_BIN" ] || die "bixi-lpac binary not found or empty: $LPAC_LOCAL_BIN"
         log "Verifying local bixi-lpac SHA-256"
-        verify_sha256 "$LPAC_LOCAL_BIN" "$LPAC_SHA256"
+        verify_sha256 "$LPAC_LOCAL_BIN" "$LPAC_SHA256" || exit 1
         install -Dm0755 "$LPAC_LOCAL_BIN" "$LPAC_BIN_DST"
     else
         LPAC_CACHE="${CACHE_DIR}/bixi-lpac"

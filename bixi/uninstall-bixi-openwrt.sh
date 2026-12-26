@@ -12,6 +12,7 @@ EUICC_SHARE_DIR="/usr/local/share/bixi-euicc"
 BRIDGE_UNIT="/etc/systemd/system/bixi-owrt-bridge.service"
 GUARD_UNIT="/etc/systemd/system/bixi-owrt-guard.service"
 OWRT_UNIT="/etc/systemd/system/bixi-openwrt.service"
+OWRT_DEFAULT_FILE="/etc/default/bixi-openwrt"
 KEEP_CACHE=0
 PURGE=0
 
@@ -63,11 +64,12 @@ if [ "$KEEP_CACHE" -eq 0 ]; then
 fi
 
 if [ "$PURGE" -eq 1 ]; then
-    echo "==> Purging persisted host settings ($STATE_DIR)"
+    echo "==> Purging persisted host settings ($STATE_DIR and $OWRT_DEFAULT_FILE)"
     [ "$STATE_DIR" = "/var/lib/bixi-owrt" ] || { echo "ERROR: Refusing unexpected path: $STATE_DIR" >&2; exit 1; }
     rm -rf "$STATE_DIR"
+    rm -f "$OWRT_DEFAULT_FILE"
 else
-    echo "==> Preserving persisted settings in $STATE_DIR (pass --purge to remove)"
+    echo "==> Preserving persisted settings in $STATE_DIR and $OWRT_DEFAULT_FILE (pass --purge to remove)"
 fi
 
 echo "==> Uninstall complete. Host networking and bixi-hotspot were left untouched."

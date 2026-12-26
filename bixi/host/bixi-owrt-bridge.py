@@ -76,7 +76,10 @@ HOTSPOT_CTL = os.environ.get("BIXI_HOTSPOT_CTL", "/usr/lib/bixi/bixi-hotspot-ctl
 HOTSPOT_SAVED = Path(os.environ.get("BIXI_HOTSPOT_SAVED", "/var/lib/bixi-owrt/hotspot-saved.json"))
 HOTSPOT_SAVED_LEGACY = Path(os.environ.get("BIXI_HOTSPOT_SAVED_LEGACY", "/run/bixi-owrt/hotspot-saved.json"))
 WIRELESS_REGDOM_FILE = Path(os.environ.get("BIXI_WIRELESS_REGDOM_PATH", "/etc/conf.d/wireless-regdom"))
+OWRT_DEFAULT_FILE = Path(os.environ.get("BIXI_OWRT_DEFAULT_FILE", "/etc/default/bixi-openwrt"))
+SYSTEMCTL_BIN = os.environ.get("BIXI_SYSTEMCTL_BIN", "/usr/bin/systemctl")
 OWRT_GUARD_TABLE = "bixi_owrt_guard"
+_AP_IFACE_RE = re.compile(r"(?:wlan|ap|uap)[0-9A-Za-z_-]{0,12}")
 ALLOWED_PEER_UIDS: frozenset[int] | None = None
 HOSTAPD_CLI_BIN = os.environ.get("BIXI_HOSTAPD_CLI", "/usr/bin/hostapd_cli")
 IW_BIN = os.environ.get("BIXI_IW_BIN", "/usr/sbin/iw")
@@ -1835,7 +1838,7 @@ def _load_saved_hotspot_config() -> dict[str, Any]:
             raw = json.loads(HOTSPOT_SAVED.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 return raw
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             pass
     if HOTSPOT_SAVED_LEGACY != HOTSPOT_SAVED and HOTSPOT_SAVED_LEGACY.is_file():
         try:
@@ -1843,7 +1846,7 @@ def _load_saved_hotspot_config() -> dict[str, Any]:
             if isinstance(raw, dict):
                 _save_hotspot_config(raw)
                 return raw
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             pass
     return {}
 
@@ -1860,6 +1863,7 @@ def hotspot_set(on: bool) -> dict[str, Any]:
         if rc != 0:
             return {"ok": False, "error": _last_line(err or out, f"hotspot stop failed (exit {rc})")}
         _hotspot_idle_wake.set()
+        _sync_owrt_lan_binding()
         return {"ok": True, "active": False, "hotspot": read_hotspot_status()}
 
     cfg = _load_saved_hotspot_config() or None
@@ -1889,10 +1893,13 @@ def hotspot_set(on: bool) -> dict[str, Any]:
         cmd.append(pw)
     rc, out, err = _run_cmd(cmd, timeout=20.0)
     if rc != 0:
+        _hotspot_idle_wake.set()
+        apply_owrt_guard_nft()
         return {"ok": False, "error": _last_line(err or out, f"hotspot start failed (exit {rc})")}
     if cfg.get("txpower") is not None:
         _set_hotspot_txpower(cfg.get("txpower"))
     _hotspot_idle_wake.set()
+    _sync_owrt_lan_binding()
     return {"ok": True, "active": True, "hotspot": read_hotspot_status()}
 
 
@@ -1969,7 +1976,7 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
             tx_int = None
             if isinstance(tx_req, int) and not isinstance(tx_req, bool):
                 tx_int = tx_req
-            elif isinstance(tx_req, str) and re.fullmatch(r'\d{1,2}', tx_req.strip()):
+            elif isinstance(tx_req, str) and re.fullmatch(r'[0-9]{1,2}', tx_req.strip()):
                 tx_int = int(tx_req.strip())
             if tx_int is None or tx_int < 5 or tx_int > 23:
                 return {'ok': False, 'error': '发射功率必须为 auto 或 5-23 dBm'}
@@ -2007,13 +2014,20 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
             return {'ok': False, 'error': err_reg or '写入国家码配置 /etc/conf.d/wireless-regdom 失败'}
         iw_bin = _find_bin(IW_BIN, ('/sbin/iw', '/usr/bin/iw'))
         if iw_bin:
-            _run_cmd([iw_bin, 'reg', 'set', country], timeout=3.0)
+            rc_reg, out_reg, err_reg = _run_cmd([iw_bin, 'reg', 'set', country], timeout=3.0)
+            if rc_reg != 0:
+                print(
+                    f"bixi-owrt-bridge: iw reg set {country} failed (exit {rc_reg}): "
+                    f"{_last_line(err_reg or out_reg, 'unknown error')}",
+                    file=sys.stderr,
+                )
 
     if not enabled:
         rc, out, err = _run_cmd([ctl, 'stop'], timeout=CMD_TIMEOUT_SEC)
         if rc != 0:
             return {'ok': False, 'error': _last_line(err or out, f'hotspot stop failed (exit {rc})')}
         _hotspot_idle_wake.set()
+        _sync_owrt_lan_binding()
         return {'ok': True, 'config': hotspot_config_get()}
 
     cmd = [ctl, 'start', ssid, band, std, sec, '1' if hidden_b else '0']
@@ -2021,13 +2035,17 @@ def hotspot_config_set(payload: Any) -> dict[str, Any]:
         cmd.append(pw)
     rc, out, err = _run_cmd(cmd, timeout=25.0)
     if rc != 0:
+        _hotspot_idle_wake.set()
+        apply_owrt_guard_nft()
         return {'ok': False, 'error': _last_line(err or out, f'hotspot start failed (exit {rc})')}
     if tx_req is not None:
         ok_tx, _norm_tx, err_tx = _set_hotspot_txpower(tx_req)
         if not ok_tx:
             _hotspot_idle_wake.set()
+            _sync_owrt_lan_binding()
             return {'ok': False, 'error': err_tx or '发射功率设置失败', 'config': hotspot_config_get()}
     _hotspot_idle_wake.set()
+    _sync_owrt_lan_binding()
     return {'ok': True, 'config': hotspot_config_get()}
 
 
@@ -2212,6 +2230,7 @@ def _hotspot_idle_tick(now: float | None = None) -> bool:
         return False
     with _hotspot_idle_lock:
         _hotspot_idle_rt.update(active_since=None, zero_since=None, last_stop=time.time())
+    _sync_owrt_lan_binding()
     return True
 
 
@@ -3112,28 +3131,101 @@ def _nft_run(args: list[str]) -> tuple[int, str, str]:
     return _run_cmd([nft_bin, *args], timeout=10.0)
 
 
-def build_owrt_guard_nft() -> str:
-    """Return idempotent nftables script restricting TCP :80 to lo and hotspot AP subnet."""
-    return (
-        f"add table inet {OWRT_GUARD_TABLE}\n"
-        f"delete table inet {OWRT_GUARD_TABLE}\n"
-        f"table inet {OWRT_GUARD_TABLE} {{\n"
-        "    chain input {\n"
-        "        type filter hook input priority -10; policy accept;\n"
-        "        tcp dport 80 iifname \"lo\" accept\n"
-        "        tcp dport 80 iifname \"rmnet_data*\" drop\n"
-        "        tcp dport 80 iifname \"rmnet*\" drop\n"
-        "        tcp dport 80 iifname \"ccmni*\" drop\n"
-        "        tcp dport 80 iifname \"wwan*\" drop\n"
-        "        tcp dport 80 iifname \"Meta\" drop\n"
-        "        tcp dport 80 ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 iifname != \"rmnet_data*\" accept\n"
-        "        tcp dport 80 drop\n"
-        "    }\n"
-        "}\n"
-    )
+def _owrt_default_file() -> Path:
+    env_path = os.environ.get("BIXI_OWRT_DEFAULT_FILE")
+    if env_path:
+        return Path(env_path)
+    return OWRT_DEFAULT_FILE
 
 
-def apply_owrt_guard_nft() -> tuple[bool, str | None]:
+def _owrt_listen_lan_enabled() -> bool:
+    """Return True only when /etc/default/bixi-openwrt explicitly enables BIXI_OWRT_LISTEN_LAN."""
+    cfg_path = _owrt_default_file()
+    try:
+        raw = cfg_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    val = ""
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if s.startswith("export "):
+            s = s[7:].strip()
+        if not s.startswith("BIXI_OWRT_LISTEN_LAN="):
+            continue
+        rhs = s.split("=", 1)[1].split("#", 1)[0].strip()
+        if len(rhs) >= 2 and rhs[0] == rhs[-1] and rhs[0] in ("'", '"'):
+            rhs = rhs[1:-1].strip()
+        val = rhs
+    return val in ("1", "10.42.0.1:80")
+
+
+def _hotspot_ap_runtime() -> tuple[bool, str]:
+    """Check whether the bixi hotspot AP is genuinely active and return (active, iface)."""
+    try:
+        st = read_hotspot_status()
+    except Exception:
+        return False, "wlan0"
+    if not bool(st.get("active")):
+        return False, "wlan0"
+    pid_file = HOTSPOT_DIR / "hostapd.pid"
+    if pid_file.is_file():
+        try:
+            pid_txt = pid_file.read_text(encoding="utf-8", errors="replace").strip()
+            pid = int(pid_txt)
+            if pid <= 0:
+                return False, "wlan0"
+            try:
+                os.kill(pid, 0)
+            except PermissionError:
+                pass
+            except OSError:
+                return False, "wlan0"
+        except (OSError, ValueError):
+            return False, "wlan0"
+    iface = str(st.get("iface") or "wlan0").strip()
+    if not _AP_IFACE_RE.fullmatch(iface):
+        iface = "wlan0"
+    return True, iface
+
+
+def build_owrt_guard_nft(allow_lan: bool | None = None, ap_iface: str | None = None) -> str:
+    """Return idempotent nftables script restricting TCP :80 to lo and (only when active) the hotspot AP iface."""
+    if allow_lan is None:
+        ap_active, detected_iface = _hotspot_ap_runtime()
+        allow_lan = bool(_owrt_listen_lan_enabled() and ap_active)
+        if ap_iface is None:
+            ap_iface = detected_iface
+    lines = [
+        f"add table inet {OWRT_GUARD_TABLE}",
+        f"delete table inet {OWRT_GUARD_TABLE}",
+        f"table inet {OWRT_GUARD_TABLE} {{",
+        "    chain input {",
+        "        type filter hook input priority -10; policy accept;",
+        '        tcp dport 80 iifname "lo" accept',
+        '        tcp dport 80 iifname "rmnet_data*" drop',
+        '        tcp dport 80 iifname "rmnet*" drop',
+        '        tcp dport 80 iifname "ccmni*" drop',
+        '        tcp dport 80 iifname "wwan*" drop',
+        '        tcp dport 80 iifname "Meta" drop',
+    ]
+    if allow_lan:
+        iface = (ap_iface or "wlan0").strip()
+        if _AP_IFACE_RE.fullmatch(iface):
+            lines.append(
+                f'        tcp dport 80 iifname "{iface}" ip saddr 10.42.0.0/24 ip daddr 10.42.0.1 accept'
+            )
+    lines.extend([
+        "        tcp dport 80 drop",
+        "    }",
+        "}",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def apply_owrt_guard_nft(allow_lan: bool | None = None, ap_iface: str | None = None) -> tuple[bool, str | None]:
     """Idempotently load inet bixi_owrt_guard to shield OpenWrt uhttpd :80."""
     nft_bin = _find_bin(NFT_BIN, ("/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft"))
     if not nft_bin:
@@ -3141,7 +3233,7 @@ def apply_owrt_guard_nft() -> tuple[bool, str | None]:
     try:
         proc = subprocess.run(
             [nft_bin, "-f", "-"],
-            input=build_owrt_guard_nft(),
+            input=build_owrt_guard_nft(allow_lan=allow_lan, ap_iface=ap_iface),
             capture_output=True,
             text=True,
             timeout=10.0,
@@ -3155,6 +3247,31 @@ def apply_owrt_guard_nft() -> tuple[bool, str | None]:
     if proc.returncode != 0:
         return False, _last_line(proc.stderr or proc.stdout, f"nft guard apply failed (exit {proc.returncode})")
     return True, None
+
+
+def _sync_owrt_lan_binding() -> None:
+    """Sync nftables TCP :80 guard and trigger non-blocking OpenWrt uhttpd rebind when LAN mode is enabled."""
+    try:
+        ok_guard, err_guard = apply_owrt_guard_nft()
+        if not ok_guard:
+            print(f"bixi-owrt-bridge: owrt guard nft sync failed: {err_guard}", file=sys.stderr)
+    except Exception as exc:
+        print(f"bixi-owrt-bridge: owrt guard nft sync error: {exc}", file=sys.stderr)
+    if not _owrt_listen_lan_enabled():
+        return
+    systemctl_bin = _find_bin(SYSTEMCTL_BIN, ("/bin/systemctl", "/usr/bin/systemctl"))
+    if not systemctl_bin:
+        return
+    try:
+        rc, out, err = _run_cmd([systemctl_bin, "try-restart", "--no-block", "bixi-openwrt.service"], timeout=5.0)
+        if rc != 0:
+            print(
+                f"bixi-owrt-bridge: bixi-openwrt try-restart failed (exit {rc}): "
+                f"{_last_line(err or out, 'unknown error')}",
+                file=sys.stderr,
+            )
+    except Exception as exc:
+        print(f"bixi-owrt-bridge: bixi-openwrt try-restart error: {exc}", file=sys.stderr)
 
 
 def _apply_ttl_nft(val: int | None) -> tuple[bool, str | None]:
@@ -5101,7 +5218,7 @@ def _parse_allowed_uids(raw: str | None) -> frozenset[int]:
     parsed: set[int] = {0}
     for token in raw.split(","):
         item = token.strip()
-        if not re.fullmatch(r"\d+", item):
+        if not re.fullmatch(r"[0-9]+", item):
             print(f"bixi-owrt-bridge: invalid BIXI_ALLOWED_UIDS entry {item!r}; falling back to uid 0 only", file=sys.stderr)
             return frozenset({0})
         uid_val = int(item)
@@ -5182,9 +5299,10 @@ class ThreadedUnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamSer
 def serve(sock_path: str) -> int:
     _replay_persisted_state()
     threading.Thread(target=_hotspot_idle_loop, daemon=True).start()
-    parent = os.path.dirname(os.path.abspath(sock_path))
-    os.makedirs(parent, mode=0o750, exist_ok=True)
-    if os.path.basename(parent) == "bixi-owrt":
+    parent = Path(sock_path).resolve().parent
+    parent_existed = parent.exists()
+    parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+    if (not parent_existed) or parent.name == "bixi-owrt":
         try:
             os.chmod(parent, 0o750)
         except OSError:
@@ -5194,7 +5312,11 @@ def serve(sock_path: str) -> int:
     except FileNotFoundError:
         pass
 
-    server = ThreadedUnixServer(sock_path, BridgeHandler)
+    old_umask = os.umask(0o117)
+    try:
+        server = ThreadedUnixServer(sock_path, BridgeHandler)
+    finally:
+        os.umask(old_umask)
     os.chmod(sock_path, 0o660)
 
     def _shutdown(_signum: int, _frame: Any) -> None:
