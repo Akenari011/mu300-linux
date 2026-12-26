@@ -19,8 +19,8 @@ AURORA_CONFIG_BASE="https://github.com/eamonxg/luci-app-aurora-config/releases/d
 AURORA_CONFIG_MANIFEST="${REPO_ROOT}/openwrt/aurora-config-packages.sha256"
 
 LPAC_BIN_DST="/usr/local/bin/bixi-lpac"
-LPAC_URL="${BIXI_LPAC_URL:-https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-lpac/bixi-lpac}"
-LPAC_SHA256="${BIXI_LPAC_SHA256:-e493177165b080d0c5f7b783b50d56789ec14401100e4187c8b82c936d20543f}"
+LPAC_URL="${BIXI_LPAC_URL:-https://github.com/Akenari011/denial-xiaomi-bixi/releases/download/bixi-lpac-r2/bixi-lpac}"
+LPAC_SHA256="${BIXI_LPAC_SHA256:-a1d1361767e69fa23727d738f4231541259ae23ed80f41fc341f8be97a51df28}"
 
 MACHINE_DIR="/var/lib/machines/openwrt"
 CACHE_DIR="${BIXI_OWRT_CACHE:-/var/cache/bixi-openwrt}"
