@@ -17,6 +17,7 @@ import { cursor } from 'uci';
 const BRIDGE_SOCK = getenv('BIXI_OWRT_BRIDGE_SOCK') || '/run/bixi-owrt/bridge.sock';
 const MODEM_DIR = getenv('MU300_DASH_DIR') || '/tmp/unisoc-modem';
 const REG_DIR = getenv('MU300_REGISTRATION_DIR') || '/run/mu300-registration';
+const EQUIP_DIR = getenv('MU300_EQUIPMENT_DIR') || '/run/unisoc-modem-equipment';
 const UBUS_SOCK = getenv('MU300_UBUS_SOCKET');
 const BRIDGE_TIMEOUT_MS = 9000;
 const MAX_RESP_BYTES = 262144;
@@ -58,6 +59,28 @@ function write_atomic(path, data) {
         return true;
     }
     return false;
+}
+
+function write_equipment(imeis) {
+    if (type(imeis) != 'array') return;
+    let has_any = false;
+    for (let idx = 0; idx < 2; idx++) {
+        let v = imeis[idx];
+        if (type(v) == 'string' && match(v, /^[0-9]{15}$/)) has_any = true;
+    }
+    if (!has_any) return;
+    let boot_id = trim(fs.readfile('/proc/sys/kernel/random/boot_id') || '');
+    if (!length(boot_id)) return;
+    mkdir_p(EQUIP_DIR);
+    let tmp_id = EQUIP_DIR + '/boot_id.part';
+    if (fs.writefile(tmp_id, boot_id + '\n')) fs.rename(tmp_id, EQUIP_DIR + '/boot_id');
+    for (let idx = 0; idx < 2; idx++) {
+        let v = imeis[idx];
+        if (type(v) == 'string' && match(v, /^[0-9]{15}$/)) {
+            let p = EQUIP_DIR + '/imei' + idx;
+            if (fs.writefile(p + '.part', v + '\n')) fs.rename(p + '.part', p);
+        }
+    }
 }
 
 function write_registration(slot, state) {
@@ -174,16 +197,21 @@ function build_mu300_payloads(slot, snap) {
         };
     }
     let neigh = (type(cl.neighbors) == 'array' && length(cl.neighbors) > 0) ? cl.neighbors : null;
-    let ident = (fw.manufacturer || fw.model || fw.revision) ? {
+    let id_in = snap.ident || {};
+    let imeis = type(snap.imeis) == 'array' ? snap.imeis : [];
+    let imei_val = id_in.imei ?? imeis[s_int] ?? null;
+    let has_ident = fw.manufacturer || fw.model || fw.revision || fw.sw_version
+        || imei_val || id_in.imsi || id_in.iccid || id_in.msisdn;
+    let ident = has_ident ? {
         ts,
         mfg: fw.manufacturer ?? null,
         model: fw.model ?? null,
         fw: fw.revision ?? fw.sw_version ?? null,
-        imei: null,
-        imsi: null,
-        iccid: null,
-        msisdn: null,
-        msisdn_source: null
+        imei: imei_val,
+        imsi: id_in.imsi ?? null,
+        iccid: id_in.iccid ?? null,
+        msisdn: id_in.msisdn ?? null,
+        msisdn_source: id_in.msisdn_source ?? (id_in.msisdn ? 'dmail' : null)
     } : null;
 
     let cell_obj = {
@@ -261,7 +289,17 @@ function run_collect(slot, mode, on_done) {
         }
         let built = build_mu300_payloads(slot, resp);
         write_atomic(dir + '/sig.json', built.sig);
-        if (mode == 'full') write_atomic(dir + '/cell.json', built.cell);
+        if (mode == 'full') {
+            write_atomic(dir + '/cell.json', built.cell);
+            write_equipment(resp.imeis);
+            if (slot == '0') {
+                query_bridge({ action: 'hotspot_status' }, (h_err, h_resp) => {
+                    if (!h_err && h_resp && h_resp.ok) {
+                        write_atomic(MODEM_DIR + '/hotspot.json', h_resp);
+                    }
+                });
+            }
+        }
         write_registration(slot, built.sim_state);
         last_update[slot] = built.sig.ts;
         last_error[slot] = null;

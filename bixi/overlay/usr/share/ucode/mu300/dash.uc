@@ -147,16 +147,7 @@ export function power() {
         ua:battery?num(rd(battery+'/current_now')):null,usb};
 };
 export function boot() {
-    let state=rd('/etc/mu300/default-boot') || 'android';
-    if(!(state in ['android','linux']))state='unknown';
-    let slot=rd('/run/mu300/linux-slot') || 'b', writable=false;
-    if(executable('/opt/mu300/bin/mu300-next-boot') && slot in ['a','b']) {
-        writable=fs.stat(ROOT+'/run/mu300/misc-bc-linux-trial.bin')?.size>0 &&
-            fs.stat(ROOT+'/run/mu300/misc-bc-android.bin')?.size>0;
-        if(slot=='b')writable = writable || fs.stat(ROOT+'/run/mu300/misc-bc-slot-b-trial.bin')?.size>0 &&
-            fs.stat(ROOT+'/run/mu300/misc-bc-slot-a.bin')?.size>0;
-    }
-    return {default:state,temporary:state=='unknown'?null:state!='linux',can_set_default:!!writable};
+    return {default:'linux', temporary:false, can_set_default:false};
 };
 function clients(dev,bus,leases) {
     if(!device(dev) || !exists('/sys/class/net/'+dev))return {rows:[],count:0};
@@ -213,15 +204,32 @@ function thermal_bucket(kind, labels) {
 };
 function bixi_wifi_status(cfg_dev) {
     let hs=obj('/run/bixi-hotspot/status.json');
-    if(type(hs)!='object')return null;
-    let active=hs.active===true || hs.active==1;
-    let b=hs.band=='6ghz'?'6 GHz':hs.band=='a'?'5 GHz':hs.band=='bg'?'2.4 GHz':text(hs.band);
-    let std=hs.standard?'Wi-Fi '+text(hs.standard):null;
+    let hsc=obj('/tmp/unisoc-modem/hotspot.json');
+    if(type(hs)!='object' && type(hsc)!='object') {
+        if(!exists('/run/bixi-owrt/bridge.sock'))return null;
+        return {
+            available:true,enabled:false,pending:false,section:'bixi-hotspot',radio:null,
+            error:null,up:false,ssid:null,channel:null,band:null,
+            width:null,country:null,enc:'none',hidden:0,
+            device:device(cfg_dev),hostapd_active:false
+        };
+    }
+    hs=type(hs)=='object'?hs:{};
+    hsc=type(hsc)=='object'?hsc:{};
+    let active=hs.active===true || hs.active==1 || (hs.active==null && hsc.active===true);
+    let band_raw=hs.band ?? hsc.band;
+    let b=band_raw=='6ghz'?'6 GHz':band_raw=='a'?'5 GHz':band_raw=='bg'?'2.4 GHz':text(band_raw);
+    let std_raw=hs.standard ?? hsc.standard;
+    let std=std_raw?'Wi-Fi '+text(std_raw):null;
+    let ch=text(hs.channel ?? hsc.channel);
+    let country=text(hs.country ?? hsc.country);
+    if(country=='00')country=null;
     return {
         available:true,enabled:active,pending:false,section:'bixi-hotspot',radio:std,
-        error:null,up:active,ssid:text(hs.ssid),channel:null,band:b,
-        width:std,country:null,enc:text(hs.security) || 'none',hidden:hs.hidden?1:0,
-        device:device(hs.iface || cfg_dev),hostapd_active:active
+        error:null,up:active,ssid:text(hs.ssid ?? hsc.ssid),channel:ch,band:b,
+        width:std || text(hsc.width),country:country,enc:text(hs.security ?? hsc.security) || 'none',
+        hidden:(hs.hidden ?? hsc.hidden)?1:0,
+        device:device(hs.iface ?? hsc.iface ?? cfg_dev),hostapd_active:active
     };
 };
 
