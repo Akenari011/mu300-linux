@@ -1,5 +1,5 @@
 {
-  "admin/network/wireless": {
+  "admin/network/bixi_wifi": {
     "title": "无线热点",
     "order": 20,
     "action": {
