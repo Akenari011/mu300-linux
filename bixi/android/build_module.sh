@@ -6,7 +6,7 @@ MU="$SCRATCH/mu300-linux"
 PROJ="$SCRATCH/bixi-openwrt-android"
 STAGE="$PROJ/.stage_overlay"
 MOD="$PROJ/module"
-OUT_ZIP="$PROJ/bixi_openwrt_v1.0.0-r1.zip"
+OUT_ZIP="$PROJ/bixi_openwrt_v1.0.0-r2.zip"
 
 echo "==> 1. Rebuilding ARM64 static bixi-owrtd & running Go tests..."
 (

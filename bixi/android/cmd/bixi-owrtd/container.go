@@ -25,10 +25,10 @@ const (
 )
 
 var owrtMirrors = []string{
-	"https://downloads.openwrt.org/releases/25.12.7/targets/armsr/armv8/" + owrtTarball,
-	"https://mirrors.ustc.edu.cn/openwrt/releases/25.12.7/targets/armsr/armv8/" + owrtTarball,
 	"https://mirrors.tuna.tsinghua.edu.cn/openwrt/releases/25.12.7/targets/armsr/armv8/" + owrtTarball,
-	"https://mirrors.aliyun.com/openwrt/releases/25.12.7/targets/armsr/armv8/" + owrtTarball,
+	"https://mirrors.ustc.edu.cn/openwrt/releases/25.12.7/targets/armsr/armv8/" + owrtTarball,
+	"https://mirror.sjtu.edu.cn/openwrt/releases/25.12.7/targets/armsr/armv8/" + owrtTarball,
+	"https://downloads.openwrt.org/releases/25.12.7/targets/armsr/armv8/" + owrtTarball,
 }
 
 func isRootfsInstalled(rootfs string) bool {
@@ -508,26 +508,55 @@ func bootstrapOpenWrt(baseDir string, fresh bool, customURL string, logw io.Writ
 				}
 			}
 		}
-		// Switch apk repositories to fast mirror fallback if needed, then install core packages inside native ARM64 chroot
+		// Use fast domestic mirrors with automatic fallback & retry; avoid --no-cache on apk add
+		// because re-fetching all 6 packages.adb concurrently via uclient-fetch easily hits EOF.
 		fmt.Fprintln(logw, "==> Installing LuCI, ucode, Aurora 1.4.0, curl, msmtp, sqlite3-cli inside container...")
 		installScript := `
 set -e
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-if ! apk update; then
-    echo "Primary OpenWrt repo failed, switching to USTC mirror..."
-    sed -i 's|https://downloads.openwrt.org|https://mirrors.ustc.edu.cn/openwrt|g' /etc/apk/repositories.d/*.list /etc/apk/repositories 2>/dev/null || true
-    apk update
+mkdir -p /var/cache/apk
+FEED_FILE="/etc/apk/repositories.d/distfeeds.list"
+if [ -f "$FEED_FILE" ]; then
+    cp "$FEED_FILE" /tmp/distfeeds.list.orig
 fi
-apk add --no-cache \
-    luci luci-i18n-base-zh-cn \
-    ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop \
-    ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-socket \
-    rpcd-mod-ucode jsonfilter flock curl ca-bundle openssl-util msmtp sqlite3-cli
+
+PKGS="luci luci-i18n-base-zh-cn ucode ucode-mod-fs ucode-mod-ubus ucode-mod-uci ucode-mod-uloop ucode-mod-nl80211 ucode-mod-rtnl ucode-mod-socket rpcd-mod-ucode jsonfilter flock curl ca-bundle openssl-util msmtp sqlite3-cli"
+MIRRORS="https://mirrors.tuna.tsinghua.edu.cn/openwrt https://mirrors.ustc.edu.cn/openwrt https://mirror.sjtu.edu.cn/openwrt https://downloads.openwrt.org"
+
+installed=0
+for m in $MIRRORS; do
+    echo "==> Trying OpenWrt apk mirror: $m"
+    if [ -f /tmp/distfeeds.list.orig ]; then
+        sed "s|https://downloads.openwrt.org|$m|g" /tmp/distfeeds.list.orig > "$FEED_FILE"
+    fi
+    for attempt in 1 2; do
+        echo "  -> apk update (attempt $attempt)..."
+        apk update || true
+        if ! apk add --simulate $PKGS >/dev/null 2>&1; then
+            echo "  -> Index incomplete on $m (attempt $attempt), retrying..."
+            sleep 1
+            continue
+        fi
+        echo "  -> Index verified complete, installing core packages..."
+        if apk add $PKGS; then
+            installed=1
+            break 2
+        fi
+        echo "  -> apk add interrupted on $m (attempt $attempt), retrying..."
+        sleep 1
+    done
+done
+rm -f /tmp/distfeeds.list.orig
+if [ "$installed" != "1" ]; then
+    echo "ERROR: all mirrors failed to install core OpenWrt packages" >&2
+    exit 1
+fi
 if ls /root/bixi-apks/*.apk >/dev/null 2>&1; then
     apk add --allow-untrusted /root/bixi-apks/*.apk
 fi
 apk del procd-ujail procd-seccomp >/dev/null 2>&1 || true
 rm -rf /root/bixi-apks
+rm -f /var/cache/apk/*.apk 2>/dev/null || true
 `
 		if err := runInContainer(baseDir, []string{"/bin/sh", "-c", installScript}, logw, logw, nil); err != nil {
 			return fmt.Errorf("apk install failed: %w", err)
@@ -554,7 +583,8 @@ for p in openssl-util msmtp sqlite3-cli; do
 done
 if [ -n "$missing" ]; then
     apk update || true
-    apk add --no-cache $missing || true
+    apk add $missing || apk add $missing || true
+    rm -f /var/cache/apk/*.apk 2>/dev/null || true
 fi
 `
 		_ = runInContainer(baseDir, []string{"/bin/sh", "-c", checkScript}, logw, logw, nil)
