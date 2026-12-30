@@ -1,6 +1,6 @@
 id=bixi_openwrt
 name=Bixi OpenWrt (MIX Flip 2)
-version=v1.0.0-r4
-versionCode=10004
+version=v1.0.0-r5
+versionCode=10005
 author=Akenari011
 description=Containerized OpenWrt 25.12.7 + Aurora 1.4.0 + bixi 5G-A dashboard (zero-leak chroot, preserves hardware GREEN/Locked). [Not Initialized — tap Open to bootstrap]

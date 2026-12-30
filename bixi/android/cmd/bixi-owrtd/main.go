@@ -185,6 +185,8 @@ func detachPidFromAppCgroup(pid int) {
 		"/dev/cpuctl/cgroup.procs",
 		"/dev/cpuset/cgroup.procs",
 		"/dev/stune/cgroup.procs",
+		"/dev/memcg/cgroup.procs",
+		"/sys/fs/cgroup/memory/cgroup.procs",
 	} {
 		_ = os.WriteFile(p, []byte(pidStr), 0o644)
 	}
@@ -552,10 +554,28 @@ func main() {
 	case "qmi-probe":
 		b := NewBridgeServer(*baseDir)
 		imeis := readAndroidIMEIs()
+		st0 := b.handleQmiStatus(0)
+		st1 := b.handleQmiStatus(1)
+		summarizeLive := func(st map[string]any) map[string]any {
+			return map[string]any{
+				"serving":     st["serving"],
+				"signal":      st["signal"],
+				"carriers":    st["carriers"],
+				"nr_ca_count": st["nr_ca_count"],
+				"ca_summary":  st["ca_summary"],
+				"is_5ga":      st["is_5ga"],
+				"nr_rrc":      st["nr_rrc"],
+				"lte_rrc":     st["lte_rrc"],
+				"phy_channel": st["phy_channel"],
+				"ident":       st["ident"],
+			}
+		}
 		out := map[string]any{
 			"imeis": imeis,
 			"slot0": b.handleLockGet(0),
 			"slot1": b.handleLockGet(1),
+			"live0": summarizeLive(st0),
+			"live1": summarizeLive(st1),
 		}
 		if dpid := readPidFile(filepath.Join(*baseDir, "run", "daemon.pid")); dpid > 1 {
 			out["daemon_cgroup"] = readTrim(fmt.Sprintf("/proc/%d/cgroup", dpid))

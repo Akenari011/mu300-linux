@@ -40,6 +40,7 @@ type androidPhoneSnap struct {
 	ChannelNum        int
 	BandwidthsKHz     []int
 	IsCA              bool
+	OverrideNetwork   string
 	NrRSRP            *int
 	NrRSRQ            *int
 	NrSINR            *int
@@ -261,6 +262,7 @@ var (
 	reCellNrarfcn    = regexp.MustCompile(`mNrarfcn\s*=\s*(\d+)`)
 	reCellEarfcn     = regexp.MustCompile(`mEarfcn\s*=\s*(\d+)`)
 	reCellBwVal      = regexp.MustCompile(`mBandwidth\s*=\s*(\d+)`)
+	reOverrideNet    = regexp.MustCompile(`overrideNetwork=([A-Za-z0-9_]+)`)
 )
 
 // parseTelephonyRegistry parses Android `dumpsys telephony.registry` output into per-slot snapshots.
@@ -303,6 +305,10 @@ func parseTelephonyRegistry(raw string) [2]androidPhoneSnap {
 				physLine = t
 			case strings.HasPrefix(t, "mCellInfo=") && cellLine == "":
 				cellLine = t
+			case strings.HasPrefix(t, "mTelephonyDisplayInfo=") && p.OverrideNetwork == "":
+				if m := reOverrideNet.FindStringSubmatch(t); m != nil && m[1] != "NONE" {
+					p.OverrideNetwork = m[1]
+				}
 			}
 		}
 
@@ -686,23 +692,41 @@ func detectActiveCellular(rmnets []rmnetInfo) (iface, ipv4, ipv6, apn string) {
 	return "rmnet_data0", "", "", apn
 }
 
+func telephonyDBPath() string {
+	for _, p := range []string{
+		"/data/user_de/0/com.android.providers.telephony/databases/telephony.db",
+		"/data/data/com.android.providers.telephony/databases/telephony.db",
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return "/data/user_de/0/com.android.providers.telephony/databases/telephony.db"
+}
+
 func readSimInfoFromDB(baseDir string) map[int]struct {
 	Slot   int
 	ICCID  string
+	IMSI   string
 	Number string
 	Name   string
 } {
 	res := map[int]struct {
 		Slot   int
 		ICCID  string
+		IMSI   string
 		Number string
 		Name   string
 	}{}
-	dbPath := "/data/data/com.android.providers.telephony/databases/telephony.db"
+	dbPath := telephonyDBPath()
 	rows, err := runContainerSQLiteJSON(baseDir, dbPath,
-		"SELECT _id, sim_id, icc_id, number, display_name FROM siminfo WHERE sim_id >= 0 ORDER BY sim_id ASC LIMIT 4;")
+		"SELECT _id, sim_id, icc_id, imsi, number, display_name FROM siminfo WHERE sim_id >= 0 ORDER BY sim_id ASC LIMIT 4;")
 	if err != nil {
-		return res
+		rows, err = runContainerSQLiteJSON(baseDir, dbPath,
+			"SELECT _id, sim_id, icc_id, number, display_name FROM siminfo WHERE sim_id >= 0 ORDER BY sim_id ASC LIMIT 4;")
+		if err != nil {
+			return res
+		}
 	}
 	for _, r := range rows {
 		subID := jsonInt(r["_id"], -1)
@@ -711,11 +735,13 @@ func readSimInfoFromDB(baseDir string) map[int]struct {
 			res[subID] = struct {
 				Slot   int
 				ICCID  string
+				IMSI   string
 				Number string
 				Name   string
 			}{
 				Slot:   slot,
 				ICCID:  jsonStr(r["icc_id"]),
+				IMSI:   jsonStr(r["imsi"]),
 				Number: jsonStr(r["number"]),
 				Name:   jsonStr(r["display_name"]),
 			}
@@ -759,7 +785,7 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 		snap.Phones[1].Slot = 1
 	}
 
-	// Merge SIM properties & telephony.db siminfo
+	// Merge SIM properties & telephony.db siminfo (located under /data/user_de/0 on Android 14-17)
 	simInfo := readSimInfoFromDB(baseDir)
 	for subID, info := range simInfo {
 		if info.Slot == 0 || info.Slot == 1 {
@@ -767,6 +793,9 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 			p.SubID = subID
 			if info.ICCID != "" {
 				p.ICCID = info.ICCID
+			}
+			if info.IMSI != "" {
+				p.IMSI = info.IMSI
 			}
 			if info.Number != "" {
 				p.MSISDN = info.Number
@@ -794,6 +823,19 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 		}
 		if p.PLMN == "" && s < len(opNums) {
 			p.PLMN = strings.TrimSpace(opNums[s])
+		}
+		// Fill ICCID / IMSI / MSISDN via native QMI UIM (0x0B) & DMS (0x0024) when DB is empty
+		if p.SimState != "absent" && (p.ICCID == "" || p.IMSI == "" || p.MSISDN == "") {
+			qi := queryQmiSimIdent(s)
+			if p.ICCID == "" && qi.ICCID != "" {
+				p.ICCID = qi.ICCID
+			}
+			if p.IMSI == "" && qi.IMSI != "" {
+				p.IMSI = qi.IMSI
+			}
+			if p.MSISDN == "" && qi.MSISDN != "" {
+				p.MSISDN = qi.MSISDN
+			}
 		}
 	}
 
@@ -1013,6 +1055,9 @@ func invalidateModemCache() {
 	modemMu.Lock()
 	modemCache = nil
 	modemMu.Unlock()
+	qmiOpMu.Lock()
+	qmiLiveCache = map[int]qmiLiveCacheEntry{}
+	qmiOpMu.Unlock()
 }
 
 func (b *BridgeServer) handleDmailInfo(force bool) map[string]any {
@@ -1056,15 +1101,35 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 	p := s.Phones[slot]
 	dmail := b.handleDmailInfo(false)
 
+	var ql *qmiLiveStatus
+	if p.SimState != "absent" && s.RadioPowered {
+		ql = queryQmiLiveStatus(slot, false)
+	}
+
 	regCode := 4
+	roaming := p.Roaming
 	if p.DataReg == 0 || p.VoiceReg == 0 {
-		if p.Roaming {
+		if roaming {
 			regCode = 5
 		} else {
 			regCode = 1
 		}
 	} else if p.DataReg == 2 || p.VoiceReg == 2 {
 		regCode = 2
+	}
+	if ql != nil && ql.Serving.Valid {
+		if ql.Serving.HasRoaming {
+			roaming = ql.Serving.Roaming
+		}
+		if ql.Serving.Registration == 1 {
+			if roaming {
+				regCode = 5
+			} else {
+				regCode = 1
+			}
+		} else if regCode == 4 {
+			regCode = int(ql.Serving.Registration)
+		}
 	}
 
 	tech := ""
@@ -1078,101 +1143,304 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 	case strings.Contains(p.Tech, "GSM") || strings.Contains(p.Tech, "EDGE"):
 		tech = "2G"
 	}
+	if ql != nil && ql.Serving.Valid && ql.Serving.Registration == 1 {
+		for _, r := range ql.Serving.Radios {
+			switch r {
+			case nasRadio5GNR:
+				tech = "5G"
+			case nasRadioLTE:
+				if tech != "5G" {
+					tech = "4G"
+				}
+			case nasRadioUMTS, nasRadioTDSCDMA:
+				if tech == "" || tech == "2G" {
+					tech = "3G"
+				}
+			case nasRadioGSM:
+				if tech == "" {
+					tech = "2G"
+				}
+			}
+		}
+	}
 
+	// Merge signal: prefer live QMI NAS 0x004F + 0x0043, fill missing fields from dumpsys telephony.registry
 	sig := map[string]any{}
-	if p.NrRSRP != nil || p.NrRSRQ != nil || p.NrSINR != nil {
-		nrSig := map[string]any{}
-		if p.NrRSRP != nil {
-			nrSig["rsrp"] = *p.NrRSRP
+	nrSig := map[string]any{}
+	if ql != nil {
+		if ql.Signal.NrRSRP != nil {
+			nrSig["rsrp"] = *ql.Signal.NrRSRP
+		} else if ql.CellLoc.HasNR && ql.CellLoc.NrRSRP < 0 && ql.CellLoc.NrRSRP > -160 {
+			nrSig["rsrp"] = ql.CellLoc.NrRSRP
 		}
-		if p.NrRSRQ != nil {
-			nrSig["rsrq"] = *p.NrRSRQ
+		if ql.Signal.NrRSRQ != nil {
+			nrSig["rsrq"] = *ql.Signal.NrRSRQ
+		} else if ql.CellLoc.HasNR && ql.CellLoc.NrRSRQ <= 10 && ql.CellLoc.NrRSRQ >= -50 {
+			nrSig["rsrq"] = ql.CellLoc.NrRSRQ
 		}
-		if p.NrSINR != nil {
-			nrSig["sinr"] = *p.NrSINR
+		if ql.Signal.NrSINR != nil {
+			nrSig["sinr"] = *ql.Signal.NrSINR
+		} else if ql.CellLoc.HasNR && ql.CellLoc.NrSNR >= -30 && ql.CellLoc.NrSNR <= 50 {
+			nrSig["sinr"] = ql.CellLoc.NrSNR
 		}
+	}
+	if nrSig["rsrp"] == nil && p.NrRSRP != nil {
+		nrSig["rsrp"] = *p.NrRSRP
+	}
+	if nrSig["rsrq"] == nil && p.NrRSRQ != nil {
+		nrSig["rsrq"] = *p.NrRSRQ
+	}
+	if nrSig["sinr"] == nil && p.NrSINR != nil {
+		nrSig["sinr"] = *p.NrSINR
+	}
+	if len(nrSig) > 0 {
 		sig["nr"] = nrSig
 	}
-	if p.LteRSRP != nil || p.LteRSRQ != nil || p.LteSINR != nil {
-		lteSig := map[string]any{}
-		if p.LteRSRP != nil {
-			lteSig["rsrp"] = *p.LteRSRP
+
+	lteSig := map[string]any{}
+	if ql != nil {
+		if ql.Signal.LteRSRP != nil {
+			lteSig["rsrp"] = *ql.Signal.LteRSRP
 		}
-		if p.LteRSRQ != nil {
-			lteSig["rsrq"] = *p.LteRSRQ
+		if ql.Signal.LteRSRQ != nil {
+			lteSig["rsrq"] = *ql.Signal.LteRSRQ
 		}
-		if p.LteSINR != nil {
-			lteSig["sinr"] = *p.LteSINR
+		if ql.Signal.LteSINR != nil {
+			lteSig["sinr"] = *ql.Signal.LteSINR
 		}
-		if p.LteRSSI != nil {
-			lteSig["rssi"] = *p.LteRSSI
+		if ql.Signal.LteRSSI != nil {
+			lteSig["rssi"] = *ql.Signal.LteRSSI
 		}
+	}
+	if lteSig["rsrp"] == nil && p.LteRSRP != nil {
+		lteSig["rsrp"] = *p.LteRSRP
+	}
+	if lteSig["rsrq"] == nil && p.LteRSRQ != nil {
+		lteSig["rsrq"] = *p.LteRSRQ
+	}
+	if lteSig["sinr"] == nil && p.LteSINR != nil {
+		lteSig["sinr"] = *p.LteSINR
+	}
+	if lteSig["rssi"] == nil && p.LteRSSI != nil {
+		lteSig["rssi"] = *p.LteRSSI
+	}
+	if len(lteSig) > 0 {
 		sig["lte"] = lteSig
 	}
 
-	cellLoc := map[string]any{}
-	if len(p.Neighbors) > 0 {
-		cellLoc["neighbors"] = p.Neighbors
+	// Merge carriers: prefer live QMI NAS (0x0031 + 0x00D2 + 0x0148 + 0x00AC), fall back to dumpsys
+	carriers := p.Carriers
+	nrCount := 0
+	var caSummary any
+	if ql != nil && len(ql.Carriers) > 0 {
+		carriers = ql.Carriers
+		nrCount = ql.NrCACount
+		if ql.CASummary != "" {
+			caSummary = ql.CASummary
+		}
+	} else {
+		for _, c := range carriers {
+			if c["rat"] == "NR" {
+				nrCount++
+			}
+		}
+		if nrCount >= 2 {
+			caSummary = fmt.Sprintf("%dCC NR-CA", nrCount)
+		}
 	}
-	if tech == "5G" || p.NrRSRP != nil {
+	// If QMI 0x0031/0x00D2 reported NR carrier(s), ensure tech reflects 5G
+	hasNRCarrier := false
+	hasLTECarrier := false
+	for _, c := range carriers {
+		if c["rat"] == "NR" {
+			hasNRCarrier = true
+		} else if c["rat"] == "LTE" {
+			hasLTECarrier = true
+		}
+	}
+	if hasNRCarrier {
+		tech = "5G"
+	}
+
+	// Merge cell_location & neighbors
+	cellLoc := map[string]any{}
+	neighbors := make([]map[string]any, 0, len(p.Neighbors))
+	if ql != nil && len(ql.CellLoc.Neighbors) > 0 {
+		neighbors = append(neighbors, ql.CellLoc.Neighbors...)
+	}
+	// Append dumpsys neighbors not already present (e.g. NR neighbors when 0x0043 only returns LTE neighbors)
+	seenNb := map[string]bool{}
+	for _, n := range neighbors {
+		seenNb[fmt.Sprintf("%v:%v:%v", n["rat"], n["arfcn"], n["pci"])] = true
+	}
+	for _, n := range p.Neighbors {
+		k := fmt.Sprintf("%v:%v:%v", n["rat"], n["arfcn"], n["pci"])
+		if !seenNb[k] {
+			seenNb[k] = true
+			neighbors = append(neighbors, n)
+		}
+	}
+	if len(neighbors) > 0 {
+		cellLoc["neighbors"] = neighbors
+	}
+
+	if tech == "5G" || hasNRCarrier || len(nrSig) > 0 || (ql != nil && ql.CellLoc.HasNR) {
 		nrCl := map[string]any{}
-		if p.ChannelNum > 0 {
+		if ql != nil && ql.CellLoc.HasNR {
+			if ql.CellLoc.NrARFCN > 0 {
+				nrCl["arfcn"] = int(ql.CellLoc.NrARFCN)
+			}
+			nrCl["pci"] = int(ql.CellLoc.NrPCI)
+			if ql.CellLoc.NrGCI > 0 {
+				nrCl["gci"] = ql.CellLoc.NrGCI
+			}
+			if ql.CellLoc.NrRSRP < 0 && ql.CellLoc.NrRSRP > -160 {
+				nrCl["rsrp"] = ql.CellLoc.NrRSRP
+			}
+			if ql.CellLoc.NrRSRQ <= 10 && ql.CellLoc.NrRSRQ >= -50 {
+				nrCl["rsrq"] = ql.CellLoc.NrRSRQ
+			}
+			if ql.CellLoc.NrSNR >= -30 && ql.CellLoc.NrSNR <= 50 {
+				nrCl["sinr"] = ql.CellLoc.NrSNR
+			}
+		}
+		if nrCl["arfcn"] == nil && ql != nil && ql.SysInfo.HasNrARFCN {
+			nrCl["arfcn"] = int(ql.SysInfo.NrARFCN)
+		}
+		if nrCl["arfcn"] == nil && p.ChannelNum > 0 && strings.Contains(p.Tech, "NR") {
 			nrCl["arfcn"] = p.ChannelNum
 		}
-		if p.PCI != nil {
+		if nrCl["pci"] == nil && ql != nil && ql.SysInfo.HasNrPCI {
+			nrCl["pci"] = int(ql.SysInfo.NrPCI)
+		}
+		if nrCl["pci"] == nil && ql != nil && ql.Phy.HasPCI && (!ql.Phy.HasRadio || ql.Phy.Radio == nasRadio5GNR) {
+			nrCl["pci"] = int(ql.Phy.PCI)
+		}
+		if nrCl["pci"] == nil && p.PCI != nil {
 			nrCl["pci"] = *p.PCI
 		}
-		if p.NrRSRP != nil {
-			nrCl["rsrp"] = *p.NrRSRP
+		if nrCl["rsrp"] == nil && nrSig["rsrp"] != nil {
+			nrCl["rsrp"] = nrSig["rsrp"]
 		}
-		if p.NrRSRQ != nil {
-			nrCl["rsrq"] = *p.NrRSRQ
+		if nrCl["rsrq"] == nil && nrSig["rsrq"] != nil {
+			nrCl["rsrq"] = nrSig["rsrq"]
 		}
-		if p.NrSINR != nil {
-			nrCl["sinr"] = *p.NrSINR
+		if nrCl["sinr"] == nil && nrSig["sinr"] != nil {
+			nrCl["sinr"] = nrSig["sinr"]
 		}
-		cellLoc["nr"] = nrCl
-	} else if tech == "4G" || p.LteRSRP != nil {
+		if len(nrCl) > 0 {
+			cellLoc["nr"] = nrCl
+		}
+	}
+	if tech == "4G" || hasLTECarrier || len(lteSig) > 0 || (ql != nil && ql.CellLoc.HasLTE) {
 		lteCl := map[string]any{}
-		if p.ChannelNum > 0 {
+		if ql != nil && ql.CellLoc.HasLTE {
+			if ql.CellLoc.LteEARFCN > 0 {
+				lteCl["earfcn"] = int(ql.CellLoc.LteEARFCN)
+			}
+			lteCl["pci"] = int(ql.CellLoc.LtePCI)
+			if ql.CellLoc.LteGCI > 0 {
+				lteCl["gci"] = int(ql.CellLoc.LteGCI)
+			}
+		}
+		if lteCl["earfcn"] == nil && p.ChannelNum > 0 && strings.Contains(p.Tech, "LTE") {
 			lteCl["earfcn"] = p.ChannelNum
 		}
-		if p.PCI != nil {
+		if lteCl["pci"] == nil && p.PCI != nil && !hasNRCarrier {
 			lteCl["pci"] = *p.PCI
 		}
-		cellLoc["lte"] = lteCl
-	}
-
-	nrCount := 0
-	for _, c := range p.Carriers {
-		if c["rat"] == "NR" {
-			nrCount++
+		if len(lteCl) > 0 {
+			cellLoc["lte"] = lteCl
 		}
 	}
-	var caSummary any
-	if nrCount >= 2 {
-		caSummary = fmt.Sprintf("%dCC NR-CA", nrCount)
-	}
 
+	plmn := p.PLMN
+	if plmn == "" && ql != nil && ql.Serving.PLMN != "" {
+		plmn = ql.Serving.PLMN
+	}
 	serving := map[string]any{
 		"registration_code": regCode,
-		"roaming":           p.Roaming,
+		"roaming":           roaming,
 		"operator":          emptyToNil(p.Operator),
-		"plmn":              emptyToNil(p.PLMN),
+		"plmn":              emptyToNil(plmn),
 		"technology":        emptyToNil(tech),
 		"nr5g_state":        nil,
 	}
-	if tech == "5G" {
-		serving["nr5g_state"] = "SA"
-		serving["nr5g_avail"] = "Some(1)"
+	if ql != nil {
+		if ql.SysInfo.HasNr5gAvail {
+			serving["nr5g_avail"] = fmt.Sprintf("Some(%d)", ql.SysInfo.Nr5gAvail)
+		}
+		if ql.SysInfo.HasDcnrRestrict {
+			serving["dcnr_restricted"] = fmt.Sprintf("Some(%d)", ql.SysInfo.DcnrRestrict)
+		}
+		if ql.CellLoc.HasNR && ql.CellLoc.NrTAC > 0 {
+			serving["nr_tac"] = int(ql.CellLoc.NrTAC)
+			serving["tac_hex"] = fmt.Sprintf("%x", ql.CellLoc.NrTAC)
+		} else if ql.SysInfo.HasNrTAC && ql.SysInfo.NrTAC > 0 {
+			serving["nr_tac"] = int(ql.SysInfo.NrTAC)
+			serving["tac_hex"] = fmt.Sprintf("%x", ql.SysInfo.NrTAC)
+		}
+		if ql.CellLoc.HasNR && ql.CellLoc.NrGCI > 0 {
+			serving["nr_cell_id"] = ql.CellLoc.NrGCI
+			serving["cid_hex"] = fmt.Sprintf("%x", ql.CellLoc.NrGCI)
+		} else if ql.SysInfo.HasNrCellID && ql.SysInfo.NrCellID > 0 {
+			serving["nr_cell_id"] = int(ql.SysInfo.NrCellID)
+			serving["cid_hex"] = fmt.Sprintf("%x", ql.SysInfo.NrCellID)
+		}
+		if ql.CellLoc.HasLTE && ql.CellLoc.LteTAC > 0 {
+			serving["lte_tac"] = int(ql.CellLoc.LteTAC)
+			if serving["tac_hex"] == nil {
+				serving["tac_hex"] = fmt.Sprintf("%x", ql.CellLoc.LteTAC)
+			}
+		} else if ql.SysInfo.HasLteTAC && ql.SysInfo.LteTAC > 0 {
+			serving["lte_tac"] = int(ql.SysInfo.LteTAC)
+			if serving["tac_hex"] == nil {
+				serving["tac_hex"] = fmt.Sprintf("%x", ql.SysInfo.LteTAC)
+			}
+		} else if ql.Serving.LTETAC != nil {
+			serving["lte_tac"] = int(*ql.Serving.LTETAC)
+		}
+		if ql.CellLoc.HasLTE && ql.CellLoc.LteGCI > 0 {
+			serving["lte_cell_id"] = int(ql.CellLoc.LteGCI)
+			if serving["cid_hex"] == nil {
+				serving["cid_hex"] = fmt.Sprintf("%x", ql.CellLoc.LteGCI)
+			}
+		} else if ql.SysInfo.HasLteCellID && ql.SysInfo.LteCellID > 0 {
+			serving["lte_cell_id"] = int(ql.SysInfo.LteCellID)
+		}
+	}
+	if tech == "5G" || hasNRCarrier {
+		if hasLTECarrier {
+			serving["nr5g_state"] = "NSA"
+		} else {
+			serving["nr5g_state"] = "SA"
+		}
+		if serving["nr5g_avail"] == nil {
+			serving["nr5g_avail"] = "Some(1)"
+		}
 	}
 
 	phy := map[string]any{}
-	if p.PCI != nil {
+	if ql != nil && ql.Phy.HasPCI {
+		phy["pci"] = int(ql.Phy.PCI)
+	} else if p.PCI != nil {
 		phy["pci"] = *p.PCI
 	}
-	if len(p.BandwidthsKHz) > 0 {
+	if ql != nil && ql.Phy.HasBW {
+		if mhz, ok := qmiDlBandwidthMHz(ql.Phy.BWCode); ok {
+			phy["bw_mhz"] = mhz
+		}
+	} else if len(p.BandwidthsKHz) > 0 {
 		phy["bw_mhz"] = float64(p.BandwidthsKHz[0]) / 1000.0
+	}
+	if ql != nil && ql.Phy.HasRadio {
+		switch ql.Phy.Radio {
+		case nasRadio5GNR:
+			phy["rat"] = "NR5G"
+		case nasRadioLTE:
+			phy["rat"] = "LTE"
+		}
+	} else if p.Tech != "" {
 		phy["rat"] = p.Tech
 	}
 
@@ -1189,6 +1457,25 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		"msisdn_source": "android",
 	}
 
+	is5ga := nrCount >= 2 || (hasNRCarrier && (p.OverrideNetwork == "NR_ADVANCED" || p.IsCA))
+	if is5ga && caSummary == nil {
+		if nrCount >= 2 {
+			caSummary = fmt.Sprintf("%dCC NR-CA", nrCount)
+		} else {
+			caSummary = "5G-A"
+		}
+	}
+
+	var nrRRC, lteRRC any
+	if ql != nil {
+		if ql.NrRRCName != "" {
+			nrRRC = ql.NrRRCName
+		}
+		if ql.LteRRCName != "" {
+			lteRRC = ql.LteRRCName
+		}
+	}
+
 	return map[string]any{
 		"ok":            true,
 		"ts":            s.TS,
@@ -1199,9 +1486,12 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		"signal":        sig,
 		"cell_location": cellLoc,
 		"phy_channel":   phy,
-		"carriers":      p.Carriers,
+		"carriers":      carriers,
 		"nr_ca_count":   nrCount,
 		"ca_summary":    caSummary,
+		"is_5ga":        is5ga,
+		"nr_rrc":        nrRRC,
+		"lte_rrc":       lteRRC,
 		"wds": map[string]any{
 			"apn": emptyToNil(s.DataAPN),
 		},
@@ -1215,7 +1505,7 @@ func (b *BridgeServer) handleQmiStatus(slot int) map[string]any {
 		"imeis": s.IMEIs,
 		"dmail": map[string]any{
 			"available":      true,
-			"attached":       p.DataReg == 0,
+			"attached":       p.DataReg == 0 || (ql != nil && ql.Serving.PSAttach == 1),
 			"active_slot":    s.ActiveSlot,
 			"data_enabled":   s.DataEnabled,
 			"data_state":     s.DataState,
@@ -1469,11 +1759,34 @@ func (b *BridgeServer) handleLockGet(slot int) map[string]any {
 
 	prefs := parseQmiSelPrefs(resp)
 	label, endc, work, desc, gran := formatModeFromPrefs(prefs)
-	lteCSV := formatBandsCSV(prefs.lteBands())
-	nrSACSV := formatBandsCSV(prefs.nrSABands())
-	nrNSACSV := formatBandsCSV(prefs.nrNSABands())
+	lteBands := prefs.lteBands()
+	nrSABands := prefs.nrSABands()
+	nrNSABands := prefs.nrNSABands()
+	lteCSV := formatBandsCSV(lteBands)
+	nrSACSV := formatBandsCSV(nrSABands)
+	nrNSACSV := formatBandsCSV(nrNSABands)
+
+	// If only one of NR SA or NR NSA is narrowed to a subset of hardware caps, surface that locked subset
+	// so locks.js does not mistakenly show "Auto" due to the other domain remaining at full hardware mask.
+	isSubsetOfCaps := func(cur, hw []uint16) bool {
+		if len(cur) == 0 || len(hw) == 0 {
+			return false
+		}
+		set := make(map[uint16]bool, len(cur))
+		for _, b := range cur {
+			set[b] = true
+		}
+		for _, hb := range hw {
+			if !set[hb] {
+				return true
+			}
+		}
+		return false
+	}
 	nrLocked := nrSACSV
 	if nrLocked == "" {
+		nrLocked = nrNSACSV
+	} else if !isSubsetOfCaps(nrSABands, caps.NRBands) && isSubsetOfCaps(nrNSABands, caps.NRBands) {
 		nrLocked = nrNSACSV
 	}
 	if cells == nil {
@@ -1663,9 +1976,9 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 			} else {
 				applyErr = err2
 			}
-		case low == "lte":
+		case low == "lte" || low == "off-lte":
 			applyErr = clearQmiLteCellLock(nas)
-		case low == "nr":
+		case low == "nr" || low == "off-nr":
 			applyErr = clearQmiNrCellLock(nas)
 		case strings.HasPrefix(low, "lte:"):
 			parts := strings.Split(strings.TrimPrefix(low, "lte:"), ",")
@@ -1680,13 +1993,12 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 			applyErr = setQmiLteCellLock(nas, uint32(earfcn), uint16(pci))
 		case strings.HasPrefix(low, "nr:"):
 			parts := strings.Split(strings.TrimPrefix(low, "nr:"), ",")
-			if len(parts) < 2 || len(parts) > 4 {
-				return map[string]any{"ok": false, "error": "NR 锁小区格式须为 nr:ARFCN,PCI[,SCS[,BAND]]"}
+			if len(parts) < 1 || len(parts) > 4 {
+				return map[string]any{"ok": false, "error": "NR 锁小区格式须为 nr:ARFCN[,PCI[,SCS[,BAND]]]"}
 			}
 			arfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
-			pci, e2 := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
-			if e1 != nil || e2 != nil || pci > 1007 {
-				return map[string]any{"ok": false, "error": "NR PCI 须为 0..1007"}
+			if e1 != nil || arfcn == 0 {
+				return map[string]any{"ok": false, "error": "无效的 NR ARFCN 频点"}
 			}
 			scs := uint32(30)
 			if arfcn >= 2016667 {
@@ -1697,9 +2009,17 @@ func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any 
 					scs = uint32(parsed)
 				}
 			}
-			if pci == 0 {
+			pciStr := ""
+			if len(parts) >= 2 {
+				pciStr = strings.TrimSpace(parts[1])
+			}
+			if pciStr == "" || pciStr == "any" || pciStr == "-" {
 				applyErr = setQmiNrCellLockARFCN(nas, uint32(arfcn), scs)
 			} else {
+				pci, e2 := strconv.ParseUint(pciStr, 10, 16)
+				if e2 != nil || pci > 1007 {
+					return map[string]any{"ok": false, "error": "NR PCI 须为 0..1007"}
+				}
 				bandInt, _ := nrArfcnToBandFreq(int(arfcn))
 				band := uint16(bandInt)
 				if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
@@ -1776,7 +2096,7 @@ func (b *BridgeServer) handleApnGet() map[string]any {
 	profiles := defaultApnProfiles()
 	// Best-effort read current carrier APNs from Android telephony.db
 	if rows, err := runContainerSQLiteJSON(b.baseDir,
-		"/data/data/com.android.providers.telephony/databases/telephony.db",
+		telephonyDBPath(),
 		"SELECT _id, name, apn, protocol, roaming_protocol, type, current FROM carriers WHERE current=1 AND apn IS NOT NULL AND apn != '' LIMIT 12;"); err == nil && len(rows) > 0 {
 		profiles = nil
 		for _, r := range rows {

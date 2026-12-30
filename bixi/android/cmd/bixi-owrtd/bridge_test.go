@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"compress/gzip"
+	"encoding/binary"
 	"encoding/json"
 	"net"
 	"os"
@@ -244,5 +245,127 @@ func TestUnicastPeerMacFilter(t *testing.T) {
 		t.Fatal("expected broadcast/multicast/zero MAC to be rejected")
 	}
 }
+
+func TestQmiLiveParsersAndCarrierMerge(t *testing.T) {
+	// 1. RF Band Info (0x0031): n78 (enum 269) ARFCN 633984 + BW 17 (NR 100 MHz)
+	extBand := make([]byte, 1+7)
+	extBand[0] = 1
+	extBand[1] = nasRadio5GNR
+	binary.LittleEndian.PutUint16(extBand[2:4], 269)
+	binary.LittleEndian.PutUint32(extBand[4:8], 633984)
+	bwTLV := make([]byte, 1+5)
+	bwTLV[0] = 1
+	bwTLV[1] = nasRadio5GNR
+	binary.LittleEndian.PutUint32(bwTLV[2:6], 17)
+	rfMsg := (&qmiMessage{ID: nasMsgGetRfBandInfo}).with(0x11, extBand).with(0x12, bwTLV)
+	rf := parseQmiRfBandInfo(rfMsg)
+	if len(rf) != 1 || rf[0].Channel != 633984 || !rf[0].HasBW || rf[0].BWCode != 17 {
+		t.Fatalf("unexpected rf band parse: %+v", rf)
+	}
+
+	// 2. ARFCN List (0x00D2): NR RRC Connected (1) + 2CC NR-CA [633984, 627264]
+	rrc := make([]byte, 4)
+	binary.LittleEndian.PutUint32(rrc, 1)
+	srv := make([]byte, 1+8)
+	srv[0] = 2
+	binary.LittleEndian.PutUint32(srv[1:5], 633984)
+	binary.LittleEndian.PutUint32(srv[5:9], 627264)
+	arMsg := (&qmiMessage{ID: nasMsgGetArfcnList}).with(0x1b, rrc).with(0x1c, srv)
+	ar := parseQmiArfcnList(arMsg)
+	if !ar.HasNrRRC || ar.NrRRC != 1 || len(ar.NrServing) != 2 || ar.NrServing[1] != 627264 {
+		t.Fatalf("unexpected arfcn list parse: %+v", ar)
+	}
+
+	// 3. PHY Channel Info (0x0148): NR PCI 331 + BW 17 (100 MHz)
+	phyVal := make([]byte, 8)
+	binary.LittleEndian.PutUint32(phyVal[0:4], 331)
+	binary.LittleEndian.PutUint32(phyVal[4:8], 17)
+	phyMsg := (&qmiMessage{ID: nasMsgGetPhyChannelInfo}).with(0x10, []byte{nasRadio5GNR}).with(0x11, phyVal)
+	phy := parseQmiPhyChannelInfo(phyMsg)
+	if !phy.HasPCI || phy.PCI != 331 || !phy.HasBW || phy.BWCode != 17 {
+		t.Fatalf("unexpected phy channel parse: %+v", phy)
+	}
+
+	// 4. Signal Info (0x004F): NR RSRP -88 dBm, SNR 22.5 dB, RSRQ -11 dB
+	nrSig := make([]byte, 4)
+	rsrpRaw, snrRaw, rsrqRaw := int16(-88), int16(225), int16(-11)
+	binary.LittleEndian.PutUint16(nrSig[0:2], uint16(rsrpRaw))
+	binary.LittleEndian.PutUint16(nrSig[2:4], uint16(snrRaw))
+	nrRsrq := make([]byte, 2)
+	binary.LittleEndian.PutUint16(nrRsrq[0:2], uint16(rsrqRaw))
+	sig := parseQmiSignalInfo((&qmiMessage{ID: nasMsgGetSignalInfo}).with(0x17, nrSig).with(0x18, nrRsrq))
+	if sig.NrRSRP == nil || *sig.NrRSRP != -88 || sig.NrSINR == nil || *sig.NrSINR != 22.5 || sig.NrRSRQ == nil || *sig.NrRSRQ != -11 {
+		t.Fatalf("unexpected signal parse: %+v", sig)
+	}
+
+	// 5. Merge effective carriers -> must synthesize PCC (633984, PCI 331, 100 MHz) + SCC1 (627264, n78)
+	st := &qmiLiveStatus{OK: true, RfBands: rf, Arfcn: ar, Phy: phy, Signal: sig}
+	buildEffectiveQmiCarriers(st)
+	if st.NrCACount != 2 || len(st.Carriers) != 2 {
+		t.Fatalf("expected 2CC NR-CA, got count=%d carriers=%+v", st.NrCACount, st.Carriers)
+	}
+	if st.Carriers[0]["role"] != "PCC" || st.Carriers[0]["pci"] != 331 || st.Carriers[0]["bw_mhz"] != float64(100) {
+		t.Fatalf("unexpected PCC carrier: %+v", st.Carriers[0])
+	}
+	if st.Carriers[1]["role"] != "SCC1" || st.Carriers[1]["band"] != 78 || st.Carriers[1]["arfcn"] != 627264 {
+		t.Fatalf("unexpected SCC1 carrier: %+v", st.Carriers[1])
+	}
+	if !strings.Contains(st.CASummary, "2CC NR-CA") {
+		t.Fatalf("expected 2CC NR-CA summary, got %q", st.CASummary)
+	}
+
+	// 6. LTE Cphy CA (0x00AC): PCell B3 + Activated SCell B1
+	pcell := make([]byte, 10)
+	binary.LittleEndian.PutUint16(pcell[0:2], 120)
+	binary.LittleEndian.PutUint16(pcell[2:4], 1850)
+	binary.LittleEndian.PutUint32(pcell[4:8], 5)   // 20 MHz
+	binary.LittleEndian.PutUint16(pcell[8:10], 122) // LTE B3
+	scells := make([]byte, 1+15)
+	scells[0] = 1
+	binary.LittleEndian.PutUint16(scells[1:3], 220)
+	binary.LittleEndian.PutUint16(scells[3:5], 100)
+	binary.LittleEndian.PutUint32(scells[5:9], 5)
+	binary.LittleEndian.PutUint16(scells[9:11], 120) // LTE B1
+	binary.LittleEndian.PutUint32(scells[11:15], 2)  // Activated
+	scells[15] = 1
+	caCells := parseQmiLteCphyCaInfo((&qmiMessage{ID: nasMsgGetLteCphyCaInfo}).with(0x13, pcell).with(0x15, scells))
+	if len(caCells) != 2 || !caCells[0].Primary || caCells[1].State != 2 {
+		t.Fatalf("unexpected LTE CA cells: %+v", caCells)
+	}
+	stLTE := &qmiLiveStatus{OK: true, LteCaCells: caCells}
+	buildEffectiveQmiCarriers(stLTE)
+	if stLTE.LteCACount != 2 || !strings.Contains(stLTE.CASummary, "2CC LTE-CA") {
+		t.Fatalf("expected 2CC LTE-CA, got count=%d summary=%q", stLTE.LteCACount, stLTE.CASummary)
+	}
+}
+
+func TestQmiUimAndMultiPciCellLock(t *testing.T) {
+	// Synthetic EF_ICCID (89860123456789012345) swapped-nibble BCD
+	rawIccid := []byte{0x98, 0x68, 0x10, 0x32, 0x54, 0x76, 0x98, 0x10, 0x32, 0x54}
+	if got := decodeBcdIccid(rawIccid); got != "89860123456789012345" {
+		t.Fatalf("unexpected ICCID: %q", got)
+	}
+	// Synthetic EF_IMSI (460011234567890): len=8, parity+d1=0x49, then swapped nibbles
+	rawImsi := []byte{0x08, 0x49, 0x06, 0x10, 0x21, 0x43, 0x65, 0x87, 0x09}
+	if got := decodeEfImsi(rawImsi); got != "460011234567890" {
+		t.Fatalf("unexpected IMSI: %q", got)
+	}
+
+	// NR Multi-PCI lock (type=3, TLV 0x13): 1 freq, 2 PCIs (331, 332), ARFCN 633984
+	tbuf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(tbuf, nasNrCellTypeMultiPCI)
+	mv := make([]byte, 1+1+4+2+4+64)
+	mv[0] = 1
+	mv[1] = 2
+	binary.LittleEndian.PutUint16(mv[2:4], 331)
+	binary.LittleEndian.PutUint16(mv[4:6], 332)
+	binary.LittleEndian.PutUint16(mv[6:8], 1<<1) // SCS 30 kHz mask
+	binary.LittleEndian.PutUint32(mv[8:12], 633984)
+	got := parseQmiNrCellLockResp((&qmiMessage{ID: nasMsgGetNrCellLock}).with(0x10, tbuf).with(0x13, mv))
+	if len(got) != 2 || got[0] != "nr:633984,331" || got[1] != "nr:633984,332" {
+		t.Fatalf("unexpected Multi-PCI lock parse: %+v", got)
+	}
+}
+
 
 
