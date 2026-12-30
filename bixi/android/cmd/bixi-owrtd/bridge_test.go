@@ -188,3 +188,61 @@ func TestCopyTreeFileAndDir(t *testing.T) {
 	}
 }
 
+func TestQmiWireAndMasks(t *testing.T) {
+	// Round-trip QMI message encode/decode with multiple TLVs
+	lteWords := bandsToMaskWords([]uint16{1, 3, 41, 66}, 4)
+	nrWords := bandsToMaskWords([]uint16{1, 28, 78, 79}, 8)
+	orig := (&qmiMessage{Kind: qmiKindResponse, Txn: 7, ID: nasMsgGetSelPref}).
+		with(0x11, []byte{byte(ratModeNR5GLTE & 0xff), byte(ratModeNR5GLTE >> 8)}).
+		with(0x23, encodeMaskWordsLE(lteWords)).
+		with(0x2b, []byte{byte(nasNrModeSAOnly), 0, 0, 0}).
+		with(0x2c, encodeMaskWordsLE(nrWords)).
+		with(0x2d, encodeMaskWordsLE(nrWords))
+	raw := orig.encode()
+	dec, err := decodeQmiMessage(raw)
+	if err != nil {
+		t.Fatalf("decodeQmiMessage failed: %v", err)
+	}
+	prefs := parseQmiSelPrefs(dec)
+	if formatBandsCSV(prefs.lteBands()) != "1,3,41,66" {
+		t.Fatalf("unexpected LTE bands: %q", formatBandsCSV(prefs.lteBands()))
+	}
+	if formatBandsCSV(prefs.nrSABands()) != "1,28,78,79" {
+		t.Fatalf("unexpected NR SA bands: %q", formatBandsCSV(prefs.nrSABands()))
+	}
+	if prefs.nrModeDesc() != "SA Only" {
+		t.Fatalf("unexpected NR mode desc: %q", prefs.nrModeDesc())
+	}
+	label, endc, _, _, _ := formatModeFromPrefs(prefs)
+	if label != "sa" || endc != "0" {
+		t.Fatalf("unexpected mode label/endc: %q / %q", label, endc)
+	}
+}
+
+func TestIMEIValidationAndParcel(t *testing.T) {
+	// Standard valid 15-digit Luhn IMEI (synthetic test value)
+	if !isValidIMEI("356938035643809") {
+		t.Fatal("expected valid Luhn IMEI")
+	}
+	if isValidIMEI("000000000000000") || isValidIMEI("123456789012345") {
+		t.Fatal("expected invalid IMEI rejection")
+	}
+	parcel := "Result: Parcel(\n" +
+		"  0x00000000: 00000000 0000000f 00350033 00390036 '........3.5.6.9.'\n" +
+		"  0x00000010: 00380033 00330030 00360035 00330034 '3.8.0.3.5.6.4.3.'\n" +
+		"  0x00000020: 00300038 00000039                   '8.0.9...        ')\n"
+	if got := parseParcelStringDigits(parcel); got != "356938035643809" {
+		t.Fatalf("unexpected parsed parcel IMEI: %q", got)
+	}
+}
+
+func TestUnicastPeerMacFilter(t *testing.T) {
+	if !isUnicastPeerMac("02:aa:bb:cc:dd:ee") {
+		t.Fatal("expected locally-administered unicast MAC to pass")
+	}
+	if isUnicastPeerMac("ff:ff:ff:ff:ff:ff") || isUnicastPeerMac("01:00:5e:00:00:fb") || isUnicastPeerMac("33:33:00:00:00:01") || isUnicastPeerMac("00:00:00:00:00:00") {
+		t.Fatal("expected broadcast/multicast/zero MAC to be rejected")
+	}
+}
+
+

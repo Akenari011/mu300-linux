@@ -158,7 +158,43 @@ type daemonSupervisor struct {
 	reloadCh chan struct{}
 }
 
+// detachPidFromAppCgroup moves a daemon or container PID out of any caller App's
+// frozen/background cgroup (e.g., SukiSU WebUI ksu.exec) so HyperOS cached-app freezer
+// ("tombstone") never freezes bixi-owrtd or OpenWrt uhttpd when SukiSU goes to background.
+func detachPidFromAppCgroup(pid int) {
+	if pid <= 1 {
+		return
+	}
+	pidStr := strconv.Itoa(pid) + "\n"
+	// Order matters: root cgroup v2 first; if kernel forbids direct root write, fall back to
+	// system/uid_0 cgroup v2; also migrate legacy cgroup v1 freezer/cpuctl/cpuset hierarchies.
+	v2Moved := false
+	for _, p := range []string{
+		"/sys/fs/cgroup/cgroup.procs",
+		"/sys/fs/cgroup/system/cgroup.procs",
+		"/sys/fs/cgroup/uid_0/cgroup.procs",
+	} {
+		if err := os.WriteFile(p, []byte(pidStr), 0o644); err == nil {
+			v2Moved = true
+			break
+		}
+	}
+	_ = v2Moved
+	for _, p := range []string{
+		"/dev/freezer/cgroup.procs",
+		"/dev/cpuctl/cgroup.procs",
+		"/dev/cpuset/cgroup.procs",
+		"/dev/stune/cgroup.procs",
+	} {
+		_ = os.WriteFile(p, []byte(pidStr), 0o644)
+	}
+	// Protect background OpenWrt supervisor from Android LMKD kills.
+	_ = os.WriteFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid), []byte("-500\n"), 0o644)
+}
+
 func (d *daemonSupervisor) run() int {
+	detachPidFromAppCgroup(os.Getpid())
+
 	runDir := filepath.Join(d.baseDir, "run")
 	_ = os.MkdirAll(runDir, 0o750)
 	daemonPidPath := filepath.Join(runDir, "daemon.pid")
@@ -408,6 +444,7 @@ func startDaemonBg(baseDir string) error {
 	runDir := filepath.Join(baseDir, "run")
 	_ = os.MkdirAll(runDir, 0o750)
 	if dpid := readPidFile(filepath.Join(runDir, "daemon.pid")); dpid > 1 && pidAlive(dpid) {
+		detachPidFromAppCgroup(dpid)
 		_ = syscall.Kill(dpid, syscall.SIGHUP)
 		return nil
 	}
@@ -419,15 +456,26 @@ func startDaemonBg(baseDir string) error {
 	if err != nil {
 		return err
 	}
+	devNull, _ := os.Open(os.DevNull)
 	cmd := exec.Command(self, "--base", baseDir, "daemon")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if devNull != nil {
+		cmd.Stdin = devNull
+	}
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		logFile.Close()
+		if devNull != nil {
+			devNull.Close()
+		}
 		return err
 	}
+	detachPidFromAppCgroup(cmd.Process.Pid)
 	logFile.Close()
+	if devNull != nil {
+		devNull.Close()
+	}
 	return nil
 }
 
@@ -438,7 +486,7 @@ func main() {
 	flag.Parse()
 	args := flag.Args()
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Usage: bixi-owrtd [--base DIR] <daemon|start|stop|restart|reload|status|status-json|bootstrap|config-set|exec|shell>")
+		fmt.Fprintln(os.Stderr, "Usage: bixi-owrtd [--base DIR] <daemon|start|stop|restart|reload|status|status-json|bootstrap|config-set|qmi-probe|exec|shell>")
 		os.Exit(2)
 	}
 
@@ -477,6 +525,7 @@ func main() {
 		fmt.Println("bixi-openwrt restarted")
 	case "reload":
 		if dpid := readPidFile(filepath.Join(*baseDir, "run", "daemon.pid")); dpid > 1 && pidAlive(dpid) {
+			detachPidFromAppCgroup(dpid)
 			_ = syscall.Kill(dpid, syscall.SIGHUP)
 			fmt.Println("reload signaled")
 		} else {
@@ -500,6 +549,19 @@ func main() {
 		} else {
 			fmt.Printf("LAN URL   : inactive (listen_lan=%v, hotspot_active=%v)\n", st["listen_lan"], st["hotspot_active"])
 		}
+	case "qmi-probe":
+		b := NewBridgeServer(*baseDir)
+		imeis := readAndroidIMEIs()
+		out := map[string]any{
+			"imeis": imeis,
+			"slot0": b.handleLockGet(0),
+			"slot1": b.handleLockGet(1),
+		}
+		if dpid := readPidFile(filepath.Join(*baseDir, "run", "daemon.pid")); dpid > 1 {
+			out["daemon_cgroup"] = readTrim(fmt.Sprintf("/proc/%d/cgroup", dpid))
+		}
+		raw, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(raw))
 	case "config-set":
 		fs := flag.NewFlagSet("config-set", flag.ExitOnError)
 		port := fs.Int("port", -1, "HTTP listen port")

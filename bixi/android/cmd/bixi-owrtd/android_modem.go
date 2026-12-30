@@ -834,10 +834,12 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 	snap.Phones[snap.ActiveSlot].IPv4 = ip4
 	snap.Phones[snap.ActiveSlot].IPv6 = ip6
 
-	// Check IMEIs via service call iphonesubinfo (best effort, optional)
+	// Populate dual-SIM IMEIs (cached: QMI DMS 0x0025 primary + Xiaomi/Android fallbacks)
+	imeis := readAndroidIMEIs()
 	for s := 0; s < 2; s++ {
-		if snap.Phones[s].IMEI != "" {
-			snap.IMEIs[s] = snap.Phones[s].IMEI
+		if imeis[s] != "" {
+			snap.Phones[s].IMEI = imeis[s]
+			snap.IMEIs[s] = imeis[s]
 		}
 	}
 
@@ -846,6 +848,165 @@ func readAndroidModemSnap(baseDir string, force bool) *androidModemSnap {
 	modemCacheAt = time.Now()
 	modemMu.Unlock()
 	return snap
+}
+
+func isValidIMEI(s string) bool {
+	if len(s) != 15 {
+		return false
+	}
+	for i := 0; i < 15; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	// Reject trivial all-zeros or all-same digits
+	same := true
+	for i := 1; i < 15; i++ {
+		if s[i] != s[0] {
+			same = false
+			break
+		}
+	}
+	if same {
+		return false
+	}
+	// Standard 15-digit Luhn check
+	sum := 0
+	for i := 0; i < 15; i++ {
+		d := int(s[i] - '0')
+		if i%2 == 1 {
+			d *= 2
+			if d > 9 {
+				d -= 9
+			}
+		}
+		sum += d
+	}
+	return sum%10 == 0
+}
+
+func parseParcelStringDigits(raw string) string {
+	var b strings.Builder
+	for _, ln := range strings.Split(raw, "\n") {
+		i := strings.IndexByte(ln, '\'')
+		j := strings.LastIndexByte(ln, '\'')
+		if i < 0 || j <= i {
+			continue
+		}
+		for _, ch := range ln[i+1 : j] {
+			if ch >= '0' && ch <= '9' {
+				b.WriteRune(ch)
+			}
+		}
+	}
+	s := b.String()
+	if len(s) >= 15 {
+		for off := 0; off+15 <= len(s); off++ {
+			cand := s[off : off+15]
+			if isValidIMEI(cand) {
+				return cand
+			}
+		}
+	}
+	return ""
+}
+
+func readAndroidIMEIs() [2]string {
+	qmiIMEIMu.Lock()
+	if qmiIMEILoaded && (qmiIMEICache[0] != "" || qmiIMEICache[1] != "") {
+		out := qmiIMEICache
+		qmiIMEIMu.Unlock()
+		return out
+	}
+	qmiIMEIMu.Unlock()
+
+	var out [2]string
+	// 1. Primary: native QMI DMS GetDeviceIds (0x0025) over AF_QIPCRTR
+	if q, err := queryQmiIMEIs(); err == nil {
+		for s := 0; s < 2; s++ {
+			if isValidIMEI(q[s]) {
+				out[s] = q[s]
+			}
+		}
+	}
+
+	// 2. Fallback: Xiaomi / Qualcomm system properties
+	propKeys := [2][]string{
+		{"ro.ril.oem.imei1", "ro.ril.oem.imei", "persist.radio.imei1", "persist.radio.imei", "ril.gsm.imei1", "ro.ril.miui.imei0"},
+		{"ro.ril.oem.imei2", "persist.radio.imei2", "ril.gsm.imei2", "ro.ril.miui.imei1"},
+	}
+	for s := 0; s < 2; s++ {
+		if out[s] != "" {
+			continue
+		}
+		for _, k := range propKeys[s] {
+			v := strings.TrimSpace(getprop(k))
+			if strings.Contains(v, ",") {
+				parts := strings.Split(v, ",")
+				if s < len(parts) && isValidIMEI(strings.TrimSpace(parts[s])) {
+					out[s] = strings.TrimSpace(parts[s])
+					break
+				}
+			} else if isValidIMEI(v) {
+				out[s] = v
+				break
+			}
+		}
+	}
+
+	// 3. Fallback: dumpsys iphonesubinfo (fast, root-readable on HyperOS)
+	if out[0] == "" || out[1] == "" {
+		rc, txt, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "iphonesubinfo")
+		if rc == 0 {
+			re15 := regexp.MustCompile(`\b(\d{15})\b`)
+			var found []string
+			seen := map[string]bool{}
+			for _, m := range re15.FindAllStringSubmatch(txt, -1) {
+				cand := m[1]
+				if isValidIMEI(cand) && !seen[cand] {
+					seen[cand] = true
+					found = append(found, cand)
+				}
+			}
+			for s := 0; s < 2 && s < len(found); s++ {
+				if out[s] == "" {
+					out[s] = found[s]
+				}
+			}
+		}
+	}
+
+	// 4. Fallback: service call iphonesubinfo (getImeiForSlot tx codes across Android 14-17)
+	if out[0] == "" || out[1] == "" {
+		for s := 0; s < 2; s++ {
+			if out[s] != "" {
+				continue
+			}
+			for _, code := range []string{"4", "3", "1"} {
+				var rc int
+				var txt string
+				if code == "1" && s == 0 {
+					rc, txt, _ = runAndroidCmd(2*time.Second, "/system/bin/service", "call", "iphonesubinfo", code, "s16", "com.android.shell")
+				} else {
+					rc, txt, _ = runAndroidCmd(2*time.Second, "/system/bin/service", "call", "iphonesubinfo", code, "i32", strconv.Itoa(s), "s16", "com.android.shell")
+				}
+				if rc == 0 {
+					if imei := parseParcelStringDigits(txt); imei != "" {
+						out[s] = imei
+						break
+					}
+				}
+			}
+		}
+	}
+
+	qmiIMEIMu.Lock()
+	if out[0] != "" || out[1] != "" {
+		qmiIMEICache = out
+		qmiIMEILoaded = true
+	}
+	qmiIMEIMu.Unlock()
+	return out
 }
 
 func invalidateModemCache() {
@@ -1170,60 +1331,430 @@ func (b *BridgeServer) handleRadioSet(on bool) map[string]any {
 	return map[string]any{"ok": true, "enabled": on}
 }
 
-func (b *BridgeServer) handleLockGet(slot int) map[string]any {
-	s := readAndroidModemSnap(b.baseDir, false)
-	p := s.Phones[slot]
-	mode := "auto"
-	if strings.Contains(p.Tech, "NR") {
-		mode = "nr_sa"
-	} else if strings.Contains(p.Tech, "LTE") {
-		mode = "lte"
+func (b *BridgeServer) bandLocksPath() string {
+	return filepath.Join(b.stateDir(), "band-locks.json")
+}
+
+func (b *BridgeServer) loadBandLockEntry(slot int) map[string]any {
+	raw := readJSONMap(b.bandLocksPath())
+	if raw == nil {
+		return map[string]any{"auto_apply": true, "lte": "", "nr": ""}
 	}
+	slots, _ := raw["slots"].(map[string]any)
+	if slots == nil {
+		return map[string]any{"auto_apply": true, "lte": "", "nr": ""}
+	}
+	entry, _ := slots[strconv.Itoa(slot)].(map[string]any)
+	if entry == nil {
+		return map[string]any{"auto_apply": true, "lte": "", "nr": ""}
+	}
+	out := map[string]any{"auto_apply": true, "lte": "", "nr": ""}
+	if v, ok := entry["auto_apply"].(bool); ok {
+		out["auto_apply"] = v
+	}
+	if v, ok := entry["lte"].(string); ok {
+		out["lte"] = v
+	}
+	if v, ok := entry["nr"].(string); ok {
+		out["nr"] = v
+	}
+	return out
+}
+
+func (b *BridgeServer) saveBandLockEntry(slot int, patch map[string]any) error {
+	raw := readJSONMap(b.bandLocksPath())
+	if raw == nil {
+		raw = map[string]any{"version": 1, "slots": map[string]any{}}
+	}
+	slots, _ := raw["slots"].(map[string]any)
+	if slots == nil {
+		slots = map[string]any{}
+	}
+	cur := b.loadBandLockEntry(slot)
+	for k, v := range patch {
+		cur[k] = v
+	}
+	slots[strconv.Itoa(slot)] = cur
+	raw["version"] = 1
+	raw["slots"] = slots
+	return writeJSONAtomic(b.bandLocksPath(), raw)
+}
+
+func (b *BridgeServer) replayBandLocks() {
+	for slot := 0; slot < 2; slot++ {
+		entry := b.loadBandLockEntry(slot)
+		autoApply, _ := entry["auto_apply"].(bool)
+		if !autoApply {
+			continue
+		}
+		for _, kind := range []string{"lte", "nr"} {
+			if val, ok := entry[kind].(string); ok && strings.TrimSpace(val) != "" {
+				_ = b.handleLockSet(slot, kind, val)
+			}
+		}
+	}
+}
+
+func formatModeFromPrefs(p qmiSelPrefs) (label, endc, work, desc, gran string) {
+	gran = p.nrModeDesc()
+	if p.HasMode {
+		work = fmt.Sprintf("0x%04x", p.ModePref)
+		desc = describeRatMode(p.ModePref)
+		switch {
+		case p.ModePref == ratModeLTEOnly:
+			label = "4g"
+		case p.ModePref == ratModeNROnly:
+			label = "sa"
+		case (p.ModePref & ratModeNR5G) != 0:
+			switch gran {
+			case "SA Only":
+				label = "sa"
+			case "NSA Only":
+				label = "nsa"
+			default:
+				label = "auto"
+			}
+		default:
+			label = "auto"
+		}
+	} else {
+		label = "auto"
+	}
+	if gran == "SA + NSA" || gran == "NSA Only" {
+		endc = "1"
+	} else {
+		endc = "0"
+	}
+	return
+}
+
+func (b *BridgeServer) handleLockGet(slot int) map[string]any {
+	entry := b.loadBandLockEntry(slot)
+	autoApplyInt := 1
+	if v, ok := entry["auto_apply"].(bool); ok && !v {
+		autoApplyInt = 0
+	}
+
+	var caps qmiBandCaps
+	capsCSV := map[string]string{"lte": "", "nr": ""}
+	if c, err := queryQmiBandCaps(slot); err == nil {
+		caps = c
+		capsCSV["lte"] = formatBandsCSV(caps.LTEBands)
+		capsCSV["nr"] = formatBandsCSV(caps.NRBands)
+	}
+
+	qmiOpMu.Lock()
+	nas, err := openNasForSlot(slot)
+	if err != nil {
+		qmiOpMu.Unlock()
+		return map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("QRTR QMI NAS 连接失败: %v", err),
+		}
+	}
+	resp, prefsErr := nas.call(&qmiMessage{ID: nasMsgGetSelPref}, 5*time.Second)
+	var cells []string
+	if prefsErr == nil {
+		cells = queryQmiCellLocks(nas)
+	}
+	nas.close()
+	qmiOpMu.Unlock()
+
+	if prefsErr != nil {
+		return map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("读取 QMI 频段偏好失败: %v", prefsErr),
+		}
+	}
+
+	prefs := parseQmiSelPrefs(resp)
+	label, endc, work, desc, gran := formatModeFromPrefs(prefs)
+	lteCSV := formatBandsCSV(prefs.lteBands())
+	nrSACSV := formatBandsCSV(prefs.nrSABands())
+	nrNSACSV := formatBandsCSV(prefs.nrNSABands())
+	nrLocked := nrSACSV
+	if nrLocked == "" {
+		nrLocked = nrNSACSV
+	}
+	if cells == nil {
+		cells = []string{}
+	}
+	firstCell := ""
+	if len(cells) > 0 {
+		firstCell = cells[0]
+	}
+
 	return map[string]any{
-		"ok":          true,
-		"ts":          time.Now().Unix(),
-		"auto_apply":  0,
-		"mode":        mode,
-		"endc":        "auto",
-		"lte":         "",
-		"nr":          "",
-		"cell":        "",
-		"cells":       []string{},
-		"write_caps":  map[string]string{"mode": "android", "band": "ro", "cell": "ro"},
-		"caps":        map[string]string{"mode": "android", "band": "ro", "cell": "ro"},
+		"ok":         true,
+		"ts":         time.Now().Unix(),
+		"auto_apply": autoApplyInt,
+		"mode": map[string]any{
+			"label": label,
+			"work":  work,
+			"gran":  gran,
+			"m1":    "",
+			"prim":  "0",
+			"desc":  desc,
+		},
+		"endc": endc,
+		"lte":  map[string]any{"locked": lteCSV, "raw": lteCSV},
+		"nr":   map[string]any{"locked": nrLocked, "raw": fmt.Sprintf("sa=%s;nsa=%s", nrSACSV, nrNSACSV)},
+		"cell": firstCell,
+		"cells": cells,
+		"write_caps": map[string]string{
+			"lte": capsCSV["lte"],
+			"nr":  capsCSV["nr"],
+		},
+		"caps": map[string]string{
+			"lte": capsCSV["lte"],
+			"nr":  capsCSV["nr"],
+		},
 		"ims_managed": true,
 		"ims_state":   "registered",
 		"volte":       nil,
 		"vonr":        nil,
-		"note":        "HyperOS 原厂系统下基带由 qcrild 独占，频段/小区锁频请配合工程模式或 NSG 操作",
 	}
 }
 
 func (b *BridgeServer) handleLockSet(slot int, kind, val string) map[string]any {
-	// Support preferred network mode via settings global preferred_network_mode if requested
-	if kind == "mode" {
-		// Standard Android RIL preferred network mode constants
-		modeMap := map[string]string{
-			"auto":  "26", // NR/LTE/TDSCDMA/CDMA/EvDo/GSM/WCDMA
-			"5g":    "26",
-			"nr_sa": "23", // NR only
-			"lte":   "11", // LTE only
-			"4g":    "11",
+	k := strings.ToLower(strings.TrimSpace(kind))
+	v := strings.TrimSpace(val)
+
+	if k == "auto_apply" {
+		on, ok := parseBoolArg(v)
+		if !ok {
+			return map[string]any{"ok": false, "error": "auto_apply 须为 on/off"}
 		}
-		if code, ok := modeMap[strings.ToLower(val)]; ok {
-			s := readAndroidModemSnap(b.baseDir, false)
-			key := "preferred_network_mode"
-			if s.Phones[slot].SubID > 0 {
-				key = fmt.Sprintf("preferred_network_mode%d", s.Phones[slot].SubID)
-			}
-			rc, _, _ := runAndroidCmd(5*time.Second, "/system/bin/settings", "put", "global", key, code)
-			if rc == 0 {
-				invalidateModemCache()
-				return map[string]any{"ok": true, "mode": val}
-			}
+		if err := b.saveBandLockEntry(slot, map[string]any{"auto_apply": on}); err != nil {
+			return map[string]any{"ok": false, "error": "保存自动重放配置失败: " + err.Error()}
+		}
+		ai := 0
+		if on {
+			ai = 1
+		}
+		return map[string]any{"ok": true, "kind": k, "val": v, "auto_apply": ai}
+	}
+
+	if k == "volte" || k == "vonr" {
+		return map[string]any{"ok": false, "error": "原厂 HyperOS 请在系统 SIM 卡设置中开关 VoLTE/VoNR"}
+	}
+
+	// Fetch hardware caps ahead of locking NAS mutex when needed for default/reset
+	var hwCaps qmiBandCaps
+	needCaps := k == "reset" || ((k == "lte" || k == "nr" || k == "nr_sa" || k == "nr_nsa") && (v == "" || strings.EqualFold(v, "auto") || strings.EqualFold(v, "default") || strings.EqualFold(v, "all")))
+	if needCaps {
+		if c, err := queryQmiBandCaps(slot); err == nil {
+			hwCaps = c
 		}
 	}
-	return map[string]any{"ok": false, "error": "原厂 HyperOS 基带由 qcrild 独占，暂不支持容器内直接写 QMI 锁频/锁小区（网络模式可在系统设置或 *#*#4636#*#* 调整）"}
+
+	qmiOpMu.Lock()
+	nas, err := openNasForSlot(slot)
+	if err != nil {
+		qmiOpMu.Unlock()
+		return map[string]any{"ok": false, "error": fmt.Sprintf("QRTR QMI NAS 连接失败: %v", err)}
+	}
+	defer func() {
+		nas.close()
+		qmiOpMu.Unlock()
+	}()
+
+	var applyErr error
+	switch k {
+	case "mode":
+		mAuto := ratModeAutoAll
+		m4G := ratModeLTEOnly
+		m5GLTE := ratModeNR5GLTE
+		m5GOnly := ratModeNROnly
+		nrBoth := nasNrModeBoth
+		nrSA := nasNrModeSAOnly
+		nrNSA := nasNrModeNSAOnly
+		switch strings.ToLower(v) {
+		case "auto", "5g":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &mAuto, NRMode: &nrBoth})
+		case "4g", "lte":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m4G})
+		case "sa":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrSA})
+		case "nr_only", "5g_only", "nr_sa":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GOnly, NRMode: &nrSA})
+		case "nsa":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrNSA})
+		default:
+			return map[string]any{"ok": false, "error": "不支持的网络模式: " + v}
+		}
+
+	case "endc":
+		m5GLTE := ratModeNR5GLTE
+		nrBoth := nasNrModeBoth
+		nrSA := nasNrModeSAOnly
+		switch strings.ToLower(v) {
+		case "on", "1", "true":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrBoth})
+		case "off", "0", "false":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{ModePref: &m5GLTE, NRMode: &nrSA})
+		default:
+			return map[string]any{"ok": false, "error": "endc 须为 on 或 off"}
+		}
+
+	case "lte":
+		var bands []uint16
+		savedVal := ""
+		low := strings.ToLower(v)
+		if low == "" || low == "auto" || low == "default" || low == "all" {
+			bands = hwCaps.LTEBands
+			if len(bands) == 0 {
+				bands = []uint16{1, 2, 3, 4, 5, 7, 8, 12, 17, 18, 19, 20, 26, 28, 34, 38, 39, 40, 41, 42, 48, 66}
+			}
+		} else {
+			var perr error
+			bands, perr = parseBandsCSV(v)
+			if perr != nil || len(bands) == 0 {
+				return map[string]any{"ok": false, "error": "无效的 LTE 频段列表: " + v}
+			}
+			savedVal = formatBandsCSV(bands)
+		}
+		applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{
+			ExtLTE:     bandsToMaskWords(bands, 4),
+			PreferExtL: len(hwCaps.LTEBands) > 0 && hwCaps.LTEBands[len(hwCaps.LTEBands)-1] > 64,
+		})
+		if applyErr == nil {
+			_ = b.saveBandLockEntry(slot, map[string]any{"lte": savedVal})
+		}
+
+	case "nr", "nr_sa", "nr_nsa":
+		var bands []uint16
+		savedVal := ""
+		low := strings.ToLower(v)
+		if low == "" || low == "auto" || low == "default" || low == "all" {
+			bands = hwCaps.NRBands
+			if len(bands) == 0 {
+				bands = []uint16{1, 3, 5, 8, 28, 41, 77, 78, 79}
+			}
+		} else {
+			var perr error
+			bands, perr = parseBandsCSV(v)
+			if perr != nil || len(bands) == 0 {
+				return map[string]any{"ok": false, "error": "无效的 NR 频段列表: " + v}
+			}
+			savedVal = formatBandsCSV(bands)
+		}
+		mask := bandsToMaskWords(bands, 8)
+		switch k {
+		case "nr":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRAll: mask})
+			if applyErr == nil {
+				_ = b.saveBandLockEntry(slot, map[string]any{"nr": savedVal})
+			}
+		case "nr_sa":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRSA: mask})
+		case "nr_nsa":
+			applyErr = applyQmiSelUpdate(nas, qmiSelUpdate{NRNSA: mask})
+		}
+
+	case "cell":
+		low := strings.ToLower(v)
+		switch {
+		case low == "" || low == "auto" || low == "off" || low == "all":
+			err1 := clearQmiLteCellLock(nas)
+			err2 := clearQmiNrCellLock(nas)
+			if err1 != nil {
+				applyErr = err1
+			} else {
+				applyErr = err2
+			}
+		case low == "lte":
+			applyErr = clearQmiLteCellLock(nas)
+		case low == "nr":
+			applyErr = clearQmiNrCellLock(nas)
+		case strings.HasPrefix(low, "lte:"):
+			parts := strings.Split(strings.TrimPrefix(low, "lte:"), ",")
+			if len(parts) != 2 {
+				return map[string]any{"ok": false, "error": "LTE 锁小区格式须为 lte:EARFCN,PCI"}
+			}
+			earfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
+			pci, e2 := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
+			if e1 != nil || e2 != nil || pci > 503 {
+				return map[string]any{"ok": false, "error": "LTE PCI 须为 0..503"}
+			}
+			applyErr = setQmiLteCellLock(nas, uint32(earfcn), uint16(pci))
+		case strings.HasPrefix(low, "nr:"):
+			parts := strings.Split(strings.TrimPrefix(low, "nr:"), ",")
+			if len(parts) < 2 || len(parts) > 4 {
+				return map[string]any{"ok": false, "error": "NR 锁小区格式须为 nr:ARFCN,PCI[,SCS[,BAND]]"}
+			}
+			arfcn, e1 := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 32)
+			pci, e2 := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
+			if e1 != nil || e2 != nil || pci > 1007 {
+				return map[string]any{"ok": false, "error": "NR PCI 须为 0..1007"}
+			}
+			scs := uint32(30)
+			if arfcn >= 2016667 {
+				scs = 120
+			}
+			if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+				if parsed, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 32); err == nil {
+					scs = uint32(parsed)
+				}
+			}
+			if pci == 0 {
+				applyErr = setQmiNrCellLockARFCN(nas, uint32(arfcn), scs)
+			} else {
+				bandInt, _ := nrArfcnToBandFreq(int(arfcn))
+				band := uint16(bandInt)
+				if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
+					bs := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(parts[3])), "n")
+					if parsed, err := strconv.ParseUint(bs, 10, 16); err == nil {
+						band = uint16(parsed)
+					}
+				}
+				if band == 0 {
+					return map[string]any{"ok": false, "error": "无法自动推断 NR 频段，请使用 nr:ARFCN,PCI,SCS,BAND"}
+				}
+				applyErr = setQmiNrCellLockPCI(nas, uint32(arfcn), uint16(pci), scs, band)
+			}
+		default:
+			return map[string]any{"ok": false, "error": "不支持的小区锁格式: " + v}
+		}
+
+	case "reset":
+		mAuto := ratModeAutoAll
+		nrBoth := nasNrModeBoth
+		lteBands := hwCaps.LTEBands
+		if len(lteBands) == 0 {
+			lteBands = []uint16{1, 2, 3, 4, 5, 7, 8, 12, 17, 18, 19, 20, 26, 28, 34, 38, 39, 40, 41, 42, 48, 66}
+		}
+		nrBands := hwCaps.NRBands
+		if len(nrBands) == 0 {
+			nrBands = []uint16{1, 3, 5, 8, 28, 41, 77, 78, 79}
+		}
+		upd := qmiSelUpdate{
+			ModePref:   &mAuto,
+			ExtLTE:     bandsToMaskWords(lteBands, 4),
+			NRAll:      bandsToMaskWords(nrBands, 8),
+			NRMode:     &nrBoth,
+			PreferExtL: len(lteBands) > 0 && lteBands[len(lteBands)-1] > 64,
+		}
+		if hwCaps.LegacyMask != 0 {
+			lm := hwCaps.LegacyMask
+			upd.BandPref = &lm
+		}
+		applyErr = applyQmiSelUpdate(nas, upd)
+		_ = clearQmiLteCellLock(nas)
+		_ = clearQmiNrCellLock(nas)
+		if applyErr == nil {
+			_ = b.saveBandLockEntry(slot, map[string]any{"lte": "", "nr": ""})
+		}
+
+	default:
+		return map[string]any{"ok": false, "error": "不支持的锁频类型: " + k}
+	}
+
+	if applyErr != nil {
+		return map[string]any{"ok": false, "error": applyErr.Error()}
+	}
+	invalidateModemCache()
+	return map[string]any{"ok": true, "kind": k, "val": v, "output": "ok"}
 }
 
 func (b *BridgeServer) apnStorePath() string {

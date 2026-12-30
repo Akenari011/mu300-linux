@@ -6,7 +6,7 @@ MU="$SCRATCH/mu300-linux"
 PROJ="$SCRATCH/bixi-openwrt-android"
 STAGE="$PROJ/.stage_overlay"
 MOD="$PROJ/module"
-OUT_ZIP="$PROJ/bixi_openwrt_v1.0.0-r3.zip"
+OUT_ZIP="$PROJ/bixi_openwrt_v1.0.0-r4.zip"
 
 echo "==> 1. Rebuilding ARM64 static bixi-owrtd & running Go tests..."
 (
@@ -38,7 +38,7 @@ import pathlib, sys
 
 stage = pathlib.Path(sys.argv[1])
 
-# (A) bixi-container-init: support BIXI_OWRT_PORT, BIXI_OWRT_LAN_IP, rmnet_data0..3, and safe cleanup without PID_NS
+# (A) bixi-container-init: support BIXI_OWRT_PORT, BIXI_OWRT_LAN_IP, rmnet_data0..3, higher uhttpd concurrency, and safe cleanup without PID_NS
 init_p = stage / "usr/libexec/bixi-container-init"
 txt = init_p.read_text(encoding="utf-8")
 
@@ -109,6 +109,8 @@ elif [ "${BIXI_OWRT_LISTEN_LAN:-0}" = "1" ] || [ "${BIXI_OWRT_LISTEN_LAN:-0}" = 
 fi"""
 assert old_listen in txt, "listen block mismatch"
 txt = txt.replace(old_listen, new_listen, 1)
+assert "-n 3 -N 100" in txt, "uhttpd concurrency flag mismatch"
+txt = txt.replace("-n 3 -N 100", "-n 16 -N 100", 1)
 init_p.write_text(txt, encoding="utf-8", newline="\n")
 
 # (B) dash.uc: recognize Android bixi host, normalize Android battery discharge sign, prefer live bixi_wan.iface

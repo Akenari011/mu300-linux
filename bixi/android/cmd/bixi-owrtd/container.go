@@ -93,6 +93,8 @@ func bindMount(src, dst string, rec, ro bool) error {
 // It makes the mount tree rslave (zero leakage to host Android global mount namespace),
 // bind-mounts kernel/runtime directories, chroots into rootfs, and execs target argv.
 func runContainerInit(baseDir string, cmdArgs []string) error {
+	detachPidFromAppCgroup(os.Getpid())
+
 	rootfs := filepath.Join(baseDir, "rootfs")
 	runDir := filepath.Join(baseDir, "run")
 	hsDir := filepath.Join(runDir, "hotspot")

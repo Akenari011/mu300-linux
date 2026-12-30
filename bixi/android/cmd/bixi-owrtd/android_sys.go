@@ -11,7 +11,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -27,6 +29,10 @@ const (
 
 var (
 	sysMu            sync.Mutex
+	hsCacheMu        sync.Mutex
+	hsCache          hotspotRuntime
+	hsCacheAt        time.Time
+	hsCacheTTL       = 3 * time.Second
 	idleLastActiveAt = time.Now()
 	reMacAddr        = regexp.MustCompile(`^([0-9a-f]{2}:){5}[0-9a-f]{2}$`)
 	reStationHead    = regexp.MustCompile(`^Station\s+([0-9a-fA-F:]{17})\s+\(on\s+([^)]+)\)`)
@@ -96,42 +102,78 @@ type hotspotRuntime struct {
 	Country  string
 }
 
+func invalidateHotspotCache() {
+	hsCacheMu.Lock()
+	hsCacheAt = time.Time{}
+	hsCacheMu.Unlock()
+}
+
+func isUnicastPeerMac(mac string) bool {
+	m := strings.ToLower(strings.TrimSpace(mac))
+	if !reMacAddr.MatchString(m) || m == "00:00:00:00:00:00" || m == "ff:ff:ff:ff:ff:ff" {
+		return false
+	}
+	b0, err := strconv.ParseUint(m[0:2], 16, 8)
+	if err != nil {
+		return false
+	}
+	// Reject multicast/broadcast MACs (LSB of first octet == 1)
+	return (b0 & 1) == 0
+}
+
 // detectHotspotRuntime inspects `iw dev`, `ip addr`, and `dumpsys wifi` to find active Android SoftAP.
 func detectHotspotRuntime() hotspotRuntime {
-	rt := hotspotRuntime{Security: "wpa2"}
+	hsCacheMu.Lock()
+	if !hsCacheAt.IsZero() && time.Since(hsCacheAt) < hsCacheTTL {
+		rt := hsCache
+		hsCacheMu.Unlock()
+		return rt
+	}
+	hsCacheMu.Unlock()
 
-	// 1. Scan `iw dev` for any interface in `type AP`
+	rt := hotspotRuntime{Security: "wpa2"}
+	nonAPIfaces := map[string]bool{}
+
+	// 1. Scan `iw dev` for any interface strictly in `type AP` (excluding P2P-GO / managed STA).
 	rc, iwOut, _ := runAndroidCmd(3*time.Second, "/system/bin/iw", "dev")
 	if rc == 0 {
 		var curIf, curType, curSSID, curCh, curWidth string
 		var curFreq int
 		flush := func() {
-			if curIf != "" && curType == "AP" {
-				rt.Active = true
-				rt.Iface = curIf
-				if curSSID != "" {
-					rt.SSID = curSSID
+			if curIf == "" {
+				return
+			}
+			if curType != "AP" {
+				nonAPIfaces[curIf] = true
+				return
+			}
+			if strings.HasPrefix(curIf, "p2p-") {
+				return
+			}
+			rt.Active = true
+			rt.Iface = curIf
+			if curSSID != "" {
+				rt.SSID = curSSID
+			}
+			if curCh != "" {
+				rt.Channel = curCh
+			}
+			if curFreq > 0 {
+				rt.Freq = curFreq
+				switch {
+				case curFreq >= 5925:
+					rt.Band = "6ghz"
+					rt.Standard = "7"
+				case curFreq >= 4900:
+					rt.Band = "a"
+					rt.Standard = "6"
+				default:
+					rt.Band = "bg"
+					rt.Standard = "6"
 				}
-				if curCh != "" {
-					rt.Channel = curCh
-				}
-				if curFreq > 0 {
-					rt.Freq = curFreq
-					switch {
-					case curFreq >= 5925:
-						rt.Band = "6ghz"
-						rt.Standard = "7"
-					case curFreq >= 4900:
-						rt.Band = "a"
-						rt.Standard = "6"
-					default:
-						rt.Band = "bg"
-						rt.Standard = "6"
-					}
-				}
-				if curWidth != "" {
-					rt.Width = curWidth
-				}
+			}
+			if curWidth != "" {
+				rt.Width = curWidth
 			}
 		}
 		reCh := regexp.MustCompile(`channel\s+(\d+)\s+\((\d+)\s+MHz\)(?:,\s+width:\s+(\d+)\s+MHz)?`)
@@ -157,9 +199,13 @@ func detectHotspotRuntime() hotspotRuntime {
 		flush()
 	}
 
-	// 2. Fallback: look for classic Android SoftAP interfaces (`swlan0`, `wlan2`, `ap0`, `wlan1`) with private IPv4
+	// 2. Fallback: look only for dedicated SoftAP interfaces (`swlan0`, `ap0`, `wlan2`),
+	// explicitly excluding any interface known to be STA/managed (e.g., Xiaomi dual-Wi-Fi `wlan1`).
 	if !rt.Active {
-		for _, cand := range []string{"swlan0", "wlan2", "ap0", "wlan1"} {
+		for _, cand := range []string{"swlan0", "ap0", "wlan2"} {
+			if nonAPIfaces[cand] {
+				continue
+			}
 			if ip := ifacePrivateIPv4(cand); ip != "" {
 				rt.Active = true
 				rt.Iface = cand
@@ -181,8 +227,8 @@ func detectHotspotRuntime() hotspotRuntime {
 		}
 	}
 
-	// 4. Parse SSID / security from dumpsys wifi if missing
-	if rt.SSID == "" {
+	// 4. Parse SSID / security from dumpsys wifi only when hotspot is active and SSID missing
+	if rt.Active && rt.SSID == "" {
 		rc, wOut, _ := runAndroidCmd(3*time.Second, "/system/bin/dumpsys", "wifi")
 		if rc == 0 {
 			reSsid := regexp.MustCompile(`SoftApConfiguration:[^\n]*SSID:\s*"([^"]+)"`)
@@ -205,6 +251,10 @@ func detectHotspotRuntime() hotspotRuntime {
 		}
 	}
 
+	hsCacheMu.Lock()
+	hsCache = rt
+	hsCacheAt = time.Now()
+	hsCacheMu.Unlock()
 	return rt
 }
 
@@ -237,33 +287,48 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 	if iface == "" {
 		return []map[string]any{}, []map[string]any{}
 	}
-	// 1. Read ARP / neighbor table for MAC -> IP
+	selfIP := ifacePrivateIPv4(iface)
+	selfMac := ""
+	if ifc, err := net.InterfaceByName(iface); err == nil && len(ifc.HardwareAddr) > 0 {
+		selfMac = strings.ToLower(ifc.HardwareAddr.String())
+	}
+
+	// 1. Read ARP / neighbor table for MAC -> IP enrichment (separate REACHABLE vs all non-failed).
 	ipByMac := map[string]string{}
+	reachableByMac := map[string]string{}
 	rc, nOut, _ := runAndroidCmd(2*time.Second, "/system/bin/ip", "-4", "neigh", "show", "dev", iface)
 	if rc == 0 {
 		for _, ln := range strings.Split(nOut, "\n") {
 			if m := reIpNeigh.FindStringSubmatch(strings.TrimSpace(ln)); m != nil {
+				ip := m[1]
+				mac := strings.ToLower(m[3])
 				state := strings.ToUpper(m[4])
+				if !isUnicastPeerMac(mac) || mac == selfMac || (selfIP != "" && ip == selfIP) {
+					continue
+				}
 				if state != "FAILED" && state != "INCOMPLETE" {
-					ipByMac[strings.ToLower(m[3])] = m[1]
+					ipByMac[mac] = ip
+				}
+				if state == "REACHABLE" || state == "DELAY" {
+					reachableByMac[mac] = ip
 				}
 			}
 		}
 	}
 
-	// 2. Read `iw dev <iface> station dump`
+	// 2. Read `iw dev <iface> station dump` as the authoritative list of currently associated clients.
 	stations := []map[string]any{}
 	leases := []map[string]any{}
 	seen := map[string]bool{}
-	rc, sOut, _ := runAndroidCmd(3*time.Second, "/system/bin/iw", "dev", iface, "station", "dump")
-	if rc == 0 {
+	sRc, sOut, _ := runAndroidCmd(3*time.Second, "/system/bin/iw", "dev", iface, "station", "dump")
+	if sRc == 0 {
 		var cur map[string]any
 		flush := func() {
 			if cur == nil {
 				return
 			}
 			mac, _ := cur["mac"].(string)
-			if mac != "" && !seen[mac] {
+			if isUnicastPeerMac(mac) && mac != selfMac && !seen[mac] {
 				seen[mac] = true
 				if ip, ok := ipByMac[mac]; ok {
 					cur["ip"] = ip
@@ -335,10 +400,12 @@ func parseAndroidHotspotClients(iface string) ([]map[string]any, []map[string]an
 			}
 		}
 		flush()
+		// When `iw station dump` succeeds, do NOT append disconnected STALE ARP entries.
+		return stations, leases
 	}
 
-	// Include any reachable ARP entries even if iw station dump didn't report them
-	for mac, ip := range ipByMac {
+	// Fallback only when `iw station dump` is unavailable: strictly include REACHABLE/DELAY neighbors.
+	for mac, ip := range reachableByMac {
 		if seen[mac] {
 			continue
 		}
@@ -480,6 +547,7 @@ func (b *BridgeServer) handleHotspotSet(on bool) map[string]any {
 			return map[string]any{"ok": false, "error": lastLine(errStr+"\n"+out, "关闭热点失败")}
 		}
 	}
+	invalidateHotspotCache()
 	b.syncHotspotFiles()
 	return map[string]any{"ok": true, "active": on}
 }
@@ -937,6 +1005,73 @@ func detectClashMihomoPids() []int {
 	return pids
 }
 
+// setProcessAffinity binds a process and all its threads (/proc/<pid>/task/*) to a CPU bitmask
+// using Linux SYS_SCHED_SETAFFINITY directly (zero dependency on toybox taskset flag variants).
+func setProcessAffinity(pid int, mask uint64) int {
+	tids := []int{pid}
+	if entries, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid)); err == nil {
+		tids = tids[:0]
+		for _, e := range entries {
+			if tid, err := strconv.Atoi(e.Name()); err == nil && tid > 0 {
+				tids = append(tids, tid)
+			}
+		}
+	}
+	var cpuSet [16]uint64 // 1024-bit cpu_set_t
+	cpuSet[0] = mask
+	applied := 0
+	for _, tid := range tids {
+		_, _, errno := syscall.RawSyscall(
+			syscall.SYS_SCHED_SETAFFINITY,
+			uintptr(tid),
+			unsafe.Sizeof(cpuSet),
+			uintptr(unsafe.Pointer(&cpuSet[0])),
+		)
+		if errno == 0 {
+			applied++
+		}
+	}
+	return applied
+}
+
+func applyHostRpsXps(enable bool) {
+	rpsVal := "0\n"
+	xpsVal := "0\n"
+	if enable {
+		rpsVal = "3f\n"
+		xpsVal = "10\n"
+	}
+	for _, pat := range []string{
+		"/sys/class/net/rmnet_data*/queues/rx-*/rps_cpus",
+		"/sys/class/net/wlan*/queues/rx-*/rps_cpus",
+		"/sys/class/net/swlan*/queues/rx-*/rps_cpus",
+	} {
+		matches, _ := filepath.Glob(pat)
+		for _, p := range matches {
+			_ = os.WriteFile(p, []byte(rpsVal), 0o644)
+		}
+	}
+	for _, pat := range []string{
+		"/sys/class/net/wlan*/queues/tx-*/xps_cpus",
+		"/sys/class/net/swlan*/queues/tx-*/xps_cpus",
+	} {
+		matches, _ := filepath.Glob(pat)
+		for _, p := range matches {
+			_ = os.WriteFile(p, []byte(xpsVal), 0o644)
+		}
+	}
+}
+
+func applyMihomoBigCore(enable bool) {
+	mask := uint64(0xff) // CPU0..7 default
+	if enable {
+		mask = uint64(0xc0) // CPU6 + CPU7 Oryon Prime cores
+	}
+	for _, pid := range detectClashMihomoPids() {
+		setProcessAffinity(pid, mask)
+	}
+}
+
 func (b *BridgeServer) handleAccelGet() map[string]any {
 	saved := readJSONMap(filepath.Join(b.stateDir(), "accel.json"))
 	en, irqRps, bigCore := false, false, false
@@ -944,6 +1079,9 @@ func (b *BridgeServer) handleAccelGet() map[string]any {
 		en, _ = saved["enabled"].(bool)
 		irqRps, _ = saved["irq_rps"].(bool)
 		bigCore, _ = saved["mihomo_bigcore"].(bool)
+	}
+	if irqRps || bigCore {
+		en = true
 	}
 	mihomo := len(detectClashMihomoPids()) > 0
 	return map[string]any{
@@ -968,24 +1106,22 @@ func (b *BridgeServer) handleAccelSet(req map[string]any) map[string]any {
 	if saved == nil {
 		saved = map[string]any{"enabled": false, "flow_offload": false, "irq_rps": false, "mihomo_bigcore": false}
 	}
+	prevIrq, _ := saved["irq_rps"].(bool)
+	prevBig, _ := saved["mihomo_bigcore"].(bool)
 	for _, k := range []string{"enabled", "irq_rps", "mihomo_bigcore"} {
 		if v, ok := req[k].(bool); ok {
 			saved[k] = v
 		}
 	}
-	enabled, _ := saved["enabled"].(bool)
 	irqRps, _ := saved["irq_rps"].(bool)
 	bigCore, _ := saved["mihomo_bigcore"].(bool)
-	if enabled && irqRps {
-		matches, _ := filepath.Glob("/sys/class/net/rmnet_data*/queues/rx-*/rps_cpus")
-		for _, p := range matches {
-			_ = os.WriteFile(p, []byte("3f\n"), 0o644)
-		}
+	// Sub-toggles operate independently in LuCI UI; keep master enabled in sync.
+	saved["enabled"] = irqRps || bigCore
+	if _, hasIrq := req["irq_rps"]; hasIrq || irqRps != prevIrq || req["enabled"] != nil {
+		applyHostRpsXps(irqRps)
 	}
-	if enabled && bigCore {
-		for _, pid := range detectClashMihomoPids() {
-			_, _, _ = runAndroidCmd(3*time.Second, "/system/bin/taskset", "-ap", "c0", strconv.Itoa(pid))
-		}
+	if _, hasBig := req["mihomo_bigcore"]; hasBig || bigCore != prevBig || req["enabled"] != nil {
+		applyMihomoBigCore(bigCore)
 	}
 	_ = writeJSONAtomic(filepath.Join(b.stateDir(), "accel.json"), saved)
 	return b.handleAccelGet()
@@ -1278,4 +1414,15 @@ func (b *BridgeServer) replayPersistedHostState() {
 			_ = applyCpuChanges(changes)
 		}
 	}
+	// Replay RPS/XPS & mihomo big-core affinity
+	if saved := readJSONMap(filepath.Join(b.stateDir(), "accel.json")); saved != nil {
+		if v, ok := saved["irq_rps"].(bool); ok && v {
+			applyHostRpsXps(true)
+		}
+		if v, ok := saved["mihomo_bigcore"].(bool); ok && v {
+			applyMihomoBigCore(true)
+		}
+	}
+	// Replay saved band locks when auto_apply is enabled
+	go b.replayBandLocks()
 }
