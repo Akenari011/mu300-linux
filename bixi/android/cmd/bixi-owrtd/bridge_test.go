@@ -139,3 +139,52 @@ func TestExtractTarGzBlocksTraversal(t *testing.T) {
 		t.Fatalf("expected traversal rejection, got %v", err)
 	}
 }
+
+func TestCopyTreeFileAndDir(t *testing.T) {
+	tmp := t.TempDir()
+	// Single regular file (e.g. bundled .apk or /etc/shadow)
+	srcFile := filepath.Join(tmp, "sample.apk")
+	if err := os.WriteFile(srcFile, []byte("apk-binary-payload"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dstFile := filepath.Join(tmp, "stage", "sample.apk")
+	if err := copyTree(srcFile, dstFile); err != nil {
+		t.Fatalf("copyTree single file failed: %v", err)
+	}
+	fi, err := os.Stat(dstFile)
+	if err != nil {
+		t.Fatalf("stat copied file: %v", err)
+	}
+	if fi.IsDir() {
+		t.Fatalf("copied file became a directory!")
+	}
+	got, err := os.ReadFile(dstFile)
+	if err != nil || string(got) != "apk-binary-payload" {
+		t.Fatalf("unexpected file content: %q err=%v", string(got), err)
+	}
+
+	// Directory tree with nested file + symlink
+	srcDir := filepath.Join(tmp, "tree")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "cfg"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("cfg", filepath.Join(srcDir, "sub", "cfg.lnk")); err != nil {
+		t.Fatal(err)
+	}
+	dstDir := filepath.Join(tmp, "tree_out")
+	if err := copyTree(srcDir, dstDir); err != nil {
+		t.Fatalf("copyTree dir failed: %v", err)
+	}
+	got2, err := os.ReadFile(filepath.Join(dstDir, "sub", "cfg"))
+	if err != nil || string(got2) != "ok" {
+		t.Fatalf("unexpected nested content: %q err=%v", string(got2), err)
+	}
+	lnk, err := os.Readlink(filepath.Join(dstDir, "sub", "cfg.lnk"))
+	if err != nil || lnk != "cfg" {
+		t.Fatalf("unexpected symlink target: %q err=%v", lnk, err)
+	}
+}
+

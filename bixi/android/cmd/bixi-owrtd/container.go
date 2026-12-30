@@ -393,7 +393,45 @@ func extractTarGz(tarPath, dstDir string) error {
 	return nil
 }
 
+func copyFileOrSymlink(src, dst string, lfi os.FileInfo) error {
+	if lfi.Mode()&os.ModeSymlink != 0 {
+		ln, err := os.Readlink(src)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		_ = os.Remove(dst)
+		return os.Symlink(ln, dst)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, lfi.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_, cerr := io.Copy(out, in)
+	if err := out.Close(); err != nil && cerr == nil {
+		cerr = err
+	}
+	return cerr
+}
+
 func copyTree(src, dst string) error {
+	rootInfo, err := os.Lstat(src)
+	if err != nil {
+		return err
+	}
+	if !rootInfo.IsDir() {
+		return copyFileOrSymlink(src, dst, rootInfo)
+	}
 	return filepath.Walk(src, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -410,35 +448,10 @@ func copyTree(src, dst string) error {
 		if err != nil {
 			return err
 		}
-		if lfi.Mode()&os.ModeSymlink != 0 {
-			ln, err := os.Readlink(path)
-			if err != nil {
-				return err
-			}
-			_ = os.MkdirAll(filepath.Dir(target), 0o755)
-			_ = os.Remove(target)
-			return os.Symlink(ln, target)
-		}
 		if lfi.IsDir() {
 			return os.MkdirAll(target, lfi.Mode().Perm())
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		in, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, lfi.Mode().Perm())
-		if err != nil {
-			return err
-		}
-		_, cerr := io.Copy(out, in)
-		if err := out.Close(); err != nil && cerr == nil {
-			cerr = err
-		}
-		return cerr
+		return copyFileOrSymlink(path, target, lfi)
 	})
 }
 
